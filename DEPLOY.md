@@ -40,7 +40,8 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 | `REDIS_VECTOR_URL` | 是 | 指向独立 Redis Vector，例如内部地址；不要指向博客主 Redis |
 | `RAG_REDIS_PASSWORD` | 是 | Redis Vector 密码；不进 Git |
 | `X_INTERNAL_TOKEN` | 是 | Agent 内部调用 token；不进 Git/日志 |
-| `LLM_BASE_URL` | TBD | LLM（生成）OpenAI-compatible base URL |
+| `LLM_PROVIDER` | 是（真实 LLM） | `fake` / `openai`；百度等兼容接口使用 `openai` |
+| `LLM_BASE_URL` | TBD | LLM（生成）OpenAI-compatible base URL；代码会自动追加 `/chat/completions` |
 | `LLM_API_KEY` | TBD | LLM（生成）密钥；不进 Git/日志 |
 | `LLM_MODEL` | TBD | 生成模型 |
 | `EMBEDDING_PROVIDER` | 是（生产） | `dashscope` / `openai`；本地测试可用 `fake` / `local` |

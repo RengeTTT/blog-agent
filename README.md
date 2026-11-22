@@ -69,7 +69,9 @@ blog-agent/
 - `X_INTERNAL_TOKEN=dev-internal-token`
 
 这用于测试和离线演示，不代表生产选型。Embedding 已支持 DashScope 的
-`text-embedding-v4`（LlamaIndex OpenAI-compatible），LLM 仍按 SPEC 的 TBD 决策。
+`text-embedding-v4`（LlamaIndex OpenAI-compatible）。LLM 支持 `fake` / `openai`；
+百度等兼容接口统一使用 `LLM_PROVIDER=openai`，通过 `LLM_BASE_URL`、`LLM_MODEL`、
+`LLM_API_KEY` 配置，不使用单独的 `baidu` provider。
 
 ## 生产 Embedding（DashScope · LlamaIndex）
 
