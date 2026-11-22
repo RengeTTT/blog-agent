@@ -182,7 +182,7 @@ docker compose logs -f agent
 
 ## 当前限制
 
-- 公开聊天仍用博客现有的前端 Mock，不调用本 Agent；本次不接 Nuxt。
+- 生产静态页 `html/js/chat-bot.js` 已通过 Java BFF 调用本 Agent；本次不接 Nuxt。
 - Java BFF 已实现但默认关闭，尚未完成真实 Agent/Redis/Nginx 联调。
 - Embedding 已选型 DashScope `text-embedding-v4`（LlamaIndex OpenAI-compatible）；
   真实 API Key/端点仍需你提供并验证；LLM 供应商仍待定。

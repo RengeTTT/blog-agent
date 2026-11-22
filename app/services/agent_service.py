@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Iterator
 
@@ -8,6 +9,8 @@ from app.core.config import Settings
 from app.graph.rag_graph import RAGGraph
 from app.repositories.vector_repository import VectorRepository
 from app.utils.sse import sse
+
+logger = logging.getLogger(__name__)
 
 
 class AgentService:
@@ -41,5 +44,13 @@ class AgentService:
             for citation in state.get("citations") or []:
                 yield sse("citation", citation.model_dump(exclude_none=True))
             yield sse("done", {})
-        except Exception:
+        except Exception as exc:
+            # Do not log the user's question or answer; the class/message is
+            # enough to distinguish LLM, Redis retrieval and graph failures.
+            logger.warning(
+                "agent stream failed requestId=%s error=%s: %s",
+                request_id,
+                type(exc).__name__,
+                str(exc)[:500],
+            )
             yield sse("error", {"message": "回答生成失败，请稍后重试。"})
