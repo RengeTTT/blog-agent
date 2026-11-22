@@ -17,6 +17,7 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         self.__class__.requests.append(json.loads(self.rfile.read(length)))
         chunks = [
+            'data: {"choices":[{"delta":{"reasoning_content":"思考"}}]}\n\n',
             'data: {"choices":[{"delta":{"content":"你"}}]}\n\n',
             'data: {"choices":[{"delta":{"content":"好"}}]}\n\n',
             "data: [DONE]\n\n",
@@ -60,6 +61,10 @@ def test_openai_compatible_streaming(llm_stub) -> None:
 
     chunks = list(llm.stream_complete("问题", [context]))
 
-    assert chunks == ["你", "好"]
+    assert [(chunk.kind, chunk.text) for chunk in chunks] == [
+        ("reasoning", "思考"),
+        ("content", "你"),
+        ("content", "好"),
+    ]
     assert requests and requests[0]["stream"] is True
     assert requests[0]["model"] == "test-model"

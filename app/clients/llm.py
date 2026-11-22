@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
-from typing import Iterator, Protocol
+from dataclasses import dataclass
+from typing import Iterator, Literal, Protocol
 
 import httpx
 
 from app.core.config import Settings
 from app.schemas.documents import RetrievedChunk
+
+
+@dataclass(frozen=True)
+class StreamDelta:
+    kind: Literal["reasoning", "content"]
+    text: str
 
 
 class LLMProvider(Protocol):
@@ -15,7 +22,7 @@ class LLMProvider(Protocol):
     def complete(self, question: str, contexts: list[RetrievedChunk]) -> str:
         ...
 
-    def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
+    def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[StreamDelta]:
         ...
 
     def ready(self) -> bool:
@@ -38,10 +45,10 @@ class FakeLLM:
             f"相关文章包括：{titles}。可参考片段：{snippet}"
         )
 
-    def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
+    def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[StreamDelta]:
         answer = self.complete(question, contexts)
         for start in range(0, len(answer), 8):
-            yield answer[start:start + 8]
+            yield StreamDelta("content", answer[start:start + 8])
 
 
 class OpenAICompatibleLLM:
@@ -95,7 +102,7 @@ class OpenAICompatibleLLM:
             data = response.json()
         return str(data["choices"][0]["message"]["content"]).strip()
 
-    def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
+    def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[StreamDelta]:
         if not self.api_key:
             raise RuntimeError("LLM_PROVIDER=openai requires LLM_API_KEY")
         with httpx.Client(timeout=self.timeout) as client:
@@ -121,12 +128,16 @@ class OpenAICompatibleLLM:
                     choices = data.get("choices") or []
                     if not choices:
                         continue
-                    delta = choices[0].get("delta") or {}
+                    choice = choices[0]
+                    delta = choice.get("delta") or {}
+                    reasoning = delta.get("reasoning_content")
+                    if reasoning:
+                        yield StreamDelta("reasoning", str(reasoning))
                     content = delta.get("content")
                     if content is None:
-                        content = (choices[0].get("message") or {}).get("content")
+                        content = (choice.get("message") or {}).get("content")
                     if content:
-                        yield str(content)
+                        yield StreamDelta("content", str(content))
 
 
 def build_llm(settings: Settings) -> LLMProvider:

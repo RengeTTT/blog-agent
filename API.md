@@ -96,9 +96,10 @@ data: <one-line-json>
 事件顺序：
 
 ```text
-meta → token* → citation* → usage → done
+meta → status? → token* → citation* → usage → done
 ```
 
+`status` 可在回答过程中重复出现，表示模型正在思考但还没有 content token。
 错误时：
 
 ```text
@@ -106,6 +107,18 @@ meta → ... → error
 ```
 
 `error` 是终止事件，不再发送 `done`。
+
+#### status
+
+```text
+event: status
+data: {"stage":"thinking"}
+```
+
+- 可选事件，用于 reasoning/thinking 阶段。
+- 不包含 reasoning 文本，不泄露思维过程。
+- 前端收到后应显示“思考中”状态；收到下一个 `token` 后隐藏。
+- 如果 reasoning 在回答中间再次出现，可以再次发送。
 
 #### meta
 

@@ -1,6 +1,13 @@
 import json
 
-from tests.conftest import TOKEN
+from fastapi.testclient import TestClient
+
+from app.clients.embeddings import FakeEmbeddingProvider
+from app.clients.llm import FakeLLM, StreamDelta
+from app.main import create_app
+from app.repositories.vector_repository import InMemoryVectorRepository
+from app.services.agent_service import AgentService
+from tests.conftest import TOKEN, make_settings
 
 
 def test_health_and_ready(client):
@@ -52,3 +59,31 @@ def test_parse_sse_frames():
     assert lines[0] == "event: token"
     payload = lines[1][len("data:"):].strip()
     assert json.loads(payload) == {"text": "你好"}
+
+class _ReasoningLLM(FakeLLM):
+    def stream_complete(self, question, contexts):
+        yield StreamDelta("reasoning", "思考中")
+        yield StreamDelta("content", "这是回答")
+
+
+def test_chat_stream_reports_thinking_status():
+    settings = make_settings()
+    embeddings = FakeEmbeddingProvider(settings.embedding_dim)
+    vectors = InMemoryVectorRepository(embeddings)
+    llm = _ReasoningLLM()
+    agent = AgentService(settings, vectors, llm)
+    app = create_app(settings, embeddings=embeddings, vectors=vectors, llm=llm, agent=agent)
+
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            headers={"X-Internal-Token": TOKEN, "Accept": "text/event-stream"},
+            json={"message": "你好"},
+        ) as response:
+            body = "".join(response.iter_text())
+
+    assert "event: status" in body
+    assert '"stage":"thinking"' in body
+    assert "event: token" in body
+    assert "这是回答" in body

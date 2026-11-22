@@ -39,20 +39,27 @@ class AgentService:
         try:
             contexts = self.graph.retrieve_contexts(question)
             answer_parts: list[str] = []
+            thinking = False
 
             # Always give the model a chance to answer greetings, identity and
             # capability questions. The prompt still requires grounding for
             # blog facts and forbids inventing unsupported article claims.
             try:
-                for chunk in self.llm.stream_complete(question, contexts):
-                    if not chunk:
+                for delta in self.llm.stream_complete(question, contexts):
+                    if delta.kind == "reasoning":
+                        if not thinking:
+                            thinking = True
+                            yield sse("status", {"stage": "thinking"})
                         continue
-                    answer_parts.append(chunk)
-                    yield sse("token", {"text": chunk})
+                    if not delta.text:
+                        continue
+                    if thinking:
+                        thinking = False
+                    answer_parts.append(delta.text)
+                    yield sse("token", {"text": delta.text})
             except Exception as exc:
                 # Some free/OpenAI-compatible gateways reject stream=true.
                 # Keep the error, then try a normal completion below.
-                stream_error = exc
                 logger.info(
                     "llm stream unavailable requestId=%s error=%s; falling back",
                     request_id,
