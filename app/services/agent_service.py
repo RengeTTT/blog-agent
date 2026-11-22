@@ -43,15 +43,25 @@ class AgentService:
             # Always give the model a chance to answer greetings, identity and
             # capability questions. The prompt still requires grounding for
             # blog facts and forbids inventing unsupported article claims.
-            for chunk in self.llm.stream_complete(question, contexts):
-                if not chunk:
-                    continue
-                answer_parts.append(chunk)
-                yield sse("token", {"text": chunk})
+            try:
+                for chunk in self.llm.stream_complete(question, contexts):
+                    if not chunk:
+                        continue
+                    answer_parts.append(chunk)
+                    yield sse("token", {"text": chunk})
+            except Exception as exc:
+                # Some free/OpenAI-compatible gateways reject stream=true.
+                # Keep the error, then try a normal completion below.
+                stream_error = exc
+                logger.info(
+                    "llm stream unavailable requestId=%s error=%s; falling back",
+                    request_id,
+                    type(exc).__name__,
+                )
 
             if not answer_parts:
-                # Some OpenAI-compatible gateways accept stream=true but
-                # return a non-SSE body; fall back to the normal completion.
+                # Non-SSE gateways and gateways without stream support still
+                # produce a usable answer through the normal completion path.
                 fallback = self.llm.complete(question, contexts)
                 if fallback:
                     answer_parts.append(fallback)
