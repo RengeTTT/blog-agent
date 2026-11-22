@@ -52,5 +52,6 @@ class AgentService:
                 request_id,
                 type(exc).__name__,
                 str(exc)[:500],
+                exc_info=True,
             )
             yield sse("error", {"message": "回答生成失败，请稍后重试。"})
