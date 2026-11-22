@@ -1,0 +1,3 @@
+# Optional local embedding runtime (large: torch/sentence-transformers).
+# Install only when EMBEDDING_PROVIDER=local.
+sentence-transformers>=3.0,<6

@@ -1,0 +1,10 @@
+[project]
+name = "blog-agent"
+version = "0.1.0"
+description = "Internal RAG agent for the RengeTTT blog"
+requires-python = ">=3.11,<3.14"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+testpaths = ["tests"]

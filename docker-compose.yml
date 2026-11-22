@@ -1,0 +1,53 @@
+services:
+  agent:
+    build: .
+    image: blog-agent:local
+    container_name: blog-agent
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      redis-vector:
+        condition: service_healthy
+    networks: [rag-net, blog-assistant-net]
+    mem_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Deliberately no ports: the agent is internal-only in this phase.
+
+  redis-vector:
+    image: redis:8.0.6-alpine
+    container_name: blog-redis-vector
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly no
+      --save 900 1
+      --maxmemory 512mb
+      --maxmemory-policy noeviction
+      --requirepass ${RAG_REDIS_PASSWORD}
+    environment:
+      RAG_REDIS_PASSWORD: ${RAG_REDIS_PASSWORD}
+    volumes:
+      - redis-vector-data:/data
+    networks: [rag-net]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$RAG_REDIS_PASSWORD\" ping >/dev/null && redis-cli -a \"$$RAG_REDIS_PASSWORD\" FT._LIST >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+networks:
+  rag-net:
+    internal: true
+  # 与 blog-nginx 后端共享的显式网络。必须先创建：
+  # docker network create blog-assistant-net
+  # 普通 bridge（非 internal）也让 Agent 能访问博客 API / DashScope。
+  blog-assistant-net:
+    external: true
+    name: blog-assistant-net
+
+volumes:
+  redis-vector-data:

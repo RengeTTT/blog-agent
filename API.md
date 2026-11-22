@@ -1,0 +1,273 @@
+# blog-agent · API 规范
+
+> **版本**：0.1.0  
+> **状态**：Draft，等待项目负责人评审  
+> **服务名**：blog-agent  
+> **约束级别**：Normative。代码实现必须与本文件及 `SPEC.md` 一致。  
+> **部署边界**：内部服务，无公网端口；本阶段不接 Java BFF。
+
+## 1. 通用约定
+
+- Base URL（内部）：`http://agent:8000`
+- 路由前缀：`/v1`
+- 传输：HTTP/1.1；SSE 使用 `text/event-stream`
+- 字符集：UTF-8
+- JSON 请求必须为 `application/json`
+- 认证：`X-Internal-Token: <token>`
+- 时间：ISO 8601 或 RFC 3339；本文不依赖博客时间格式
+- ID：字符串，禁止转成数字
+
+Agent 的 HTTP 错误使用独立格式：
+
+```json
+{
+  "code": 400,
+  "message": "message is required"
+}
+```
+
+不要复用博客的 `{ code, message, data }` Result envelope；Agent 不返回博客业务数据包装。
+
+## 2. 认证
+
+除健康检查外，所有接口必须校验：
+
+```http
+X-Internal-Token: <shared-internal-token>
+```
+
+- token 来自环境变量/Secret，不写入代码、日志或 Git。
+- 缺失或错误：HTTP 401，body `{ "code": 401, "message": "unauthorized" }`。
+- 健康检查 `/healthz`、`/readyz` 允许内部无 token 访问，但不得暴露公网。
+
+## 3. `POST /v1/chat/stream`
+
+### 3.1 请求
+
+```http
+POST /v1/chat/stream
+Content-Type: application/json
+Accept: text/event-stream
+X-Internal-Token: <token>
+```
+
+```json
+{
+  "message": "这个博客主要写什么？",
+  "requestId": "optional-request-id"
+}
+```
+
+字段：
+
+| 字段 | 类型 | 必填 | 约束 |
+|---|---|---|---|
+| `message` | string | 是 | 去除首尾空白后 1–500 字符 |
+| `requestId` | string | 否 | 调用方请求 ID；≤128 字符；缺省由服务生成 |
+
+不支持 `conversationId`、历史消息、用户 ID 或浏览器 Cookie。当前没有多轮会话。
+
+### 3.2 成功响应
+
+```http
+HTTP/1.1 200 OK
+Content-Type: text/event-stream; charset=utf-8
+Cache-Control: no-cache, no-transform
+Connection: keep-alive
+X-Accel-Buffering: no
+```
+
+SSE 帧格式：
+
+```text
+event: <event-name>
+data: <one-line-json>
+
+```
+
+- 每个事件必须有一行 `event:` 和一行 `data:`。
+- `data` 必须是单行 JSON；不要在 JSON 中插入未转义换行。
+- 事件之间用空行分隔。
+- 可发送注释心跳 `: keep-alive`；客户端应忽略。
+- 不支持 `id:` 重连语义；断线后由调用方重新发起。
+
+### 3.3 事件
+
+事件顺序：
+
+```text
+meta → token* → citation* → usage → done
+```
+
+错误时：
+
+```text
+meta → ... → error
+```
+
+`error` 是终止事件，不再发送 `done`。
+
+#### meta
+
+```text
+event: meta
+data: {"requestId":"...","model":"..."}
+```
+
+- 第一个事件。
+- `model` 是本次使用的生成模型标识；不得包含密钥。
+
+#### token
+
+```text
+event: token
+data: {"text":"这个博客"}
+```
+
+- 可重复多次。
+- `text` 是增量文本；客户端按顺序拼接。
+- 不保证每个 token 是完整词；只保证最终拼接为答案。
+
+#### citation
+
+```text
+event: citation
+data: {"postId":"1969000000000000006","title":"周末咖啡馆漫游记","url":"/post.html?id=1969000000000000006","anchor":"optional-heading-id","snippet":"optional"}
+```
+
+字段：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `postId` | string | 是 | 博客文章 ID |
+| `title` | string | 是 | 文章标题 |
+| `url` | string | 是 | 同源路径 `/post.html?id=...` 或 `https://www.rengettt.xyz/...` |
+| `anchor` | string | 否 | 标题锚点，不含 `#` |
+| `snippet` | string | 否 | 引用片段摘要，≤300 字符 |
+
+- 只允许实际检索到的文章；不得由模型编造。
+- 同一文章可只发一次；不要重复发送相同 citation。
+- 外部域名 URL 会被前端拒绝，Agent 不应发送。
+
+#### usage
+
+```text
+event: usage
+data: {"promptTokens":320,"completionTokens":96,"totalTokens":416}
+```
+
+- 在 `done` 前发送。
+- 无法获得 provider usage 时可省略；不要伪造 token 数。
+
+#### done
+
+```text
+event: done
+data: {}
+```
+
+- 正常终止事件。
+- 发送后关闭流。
+
+#### error
+
+```text
+event: error
+data: {"message":"检索服务暂时不可用"}
+```
+
+- 流已开始后的错误使用此事件。
+- `message` 是可直接展示的短文本；不得包含堆栈、密钥、内部 URL。
+- 发送后关闭流。
+
+### 3.4 HTTP 错误（流开始前）
+
+| HTTP | 条件 | body |
+|---|---|---|
+| 400 | JSON 无效、message 为空、message > 500 | `{ "code": 400, "message": "..." }` |
+| 401 | 缺失/错误 `X-Internal-Token` | `{ "code": 401, "message": "unauthorized" }` |
+| 404 | 路由不存在 | `{ "code": 404, "message": "not found" }` |
+| 405 | 方法错误 | `{ "code": 405, "message": "method not allowed" }` |
+| 415 | Content-Type 不是 application/json | `{ "code": 415, "message": "unsupported media type" }` |
+| 429 | 预留：调用方超配额 | `{ "code": 429, "message": "quota exceeded" }` |
+| 503 | Agent 未就绪/依赖不可用 | `{ "code": 503, "message": "service unavailable" }` |
+
+流开始后不能再改 HTTP 状态；运行时错误用 `event: error`。
+
+## 4. 健康检查
+
+### `GET /healthz`
+
+进程存活检查，不检查外部依赖：
+
+```json
+{ "status": "ok" }
+```
+
+### `GET /readyz`
+
+就绪检查：
+
+- Redis Vector 可连接；
+- 目标索引存在；
+- embedding/LLM provider 初始化完成；
+- 不实际调用 LLM。
+
+成功：
+
+```json
+{ "status": "ready" }
+```
+
+失败：HTTP 503
+
+```json
+{ "status": "not_ready", "reason": "redis_vector_unavailable" }
+```
+
+`reason` 只使用稳定的机器可读枚举，不返回连接串或密钥。
+
+## 5. 调用示例
+
+```bash
+curl -N -X POST http://agent:8000/v1/chat/stream \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: text/event-stream' \
+  -H 'X-Internal-Token: ***' \
+  -d '{"message":"这个博客主要写什么？","requestId":"smoke-1"}'
+```
+
+期望：
+
+```text
+event: meta
+data: {"requestId":"smoke-1","model":"..."}
+
+event: token
+data: {"text":"..."}
+
+event: citation
+data: {"postId":"...","title":"...","url":"/post.html?id=..."}
+
+event: usage
+data: {"promptTokens":0,"completionTokens":0,"totalTokens":0}
+
+event: done
+data: {}
+
+```
+
+## 6. 兼容性与限制
+
+- 当前与 Nuxt Mock `POST {message}` + SSE 事件契约兼容。
+- 新增字段必须向后兼容；删除/改义必须升 API 版本。
+- 当前不提供：
+  - 用户登录/匿名 Cookie；
+  - 多轮 conversation history；
+  - 流式以外的同步问答接口；
+  - 文档上传；
+  - 公网直连。
+- 公开聊天必须经过后续 Java BFF；Agent 不作为浏览器直连目标。
+- API 版本升级规则：
+  - 兼容新增：保持 `/v1`；
+  - 破坏性变更：新增 `/v2`，并在 SPEC/DEPLOY 记录迁移。
