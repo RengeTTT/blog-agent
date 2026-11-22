@@ -37,11 +37,36 @@ class AgentService:
         request_id = request_id or str(uuid.uuid4())
         yield sse("meta", {"requestId": request_id, "model": self.llm.model})
         try:
-            state = self.graph.run(question)
-            answer = str(state.get("answer") or "").strip()
-            for start in range(0, len(answer), 8):
-                yield sse("token", {"text": answer[start:start + 8]})
-            for citation in state.get("citations") or []:
+            contexts = self.graph.retrieve_contexts(question)
+            answer_parts: list[str] = []
+
+            # Always give the model a chance to answer greetings, identity and
+            # capability questions. The prompt still requires grounding for
+            # blog facts and forbids inventing unsupported article claims.
+            for chunk in self.llm.stream_complete(question, contexts):
+                if not chunk:
+                    continue
+                answer_parts.append(chunk)
+                yield sse("token", {"text": chunk})
+
+            if not answer_parts:
+                # Some OpenAI-compatible gateways accept stream=true but
+                # return a non-SSE body; fall back to the normal completion.
+                fallback = self.llm.complete(question, contexts)
+                if fallback:
+                    answer_parts.append(fallback)
+                    for start in range(0, len(fallback), 8):
+                        yield sse("token", {"text": fallback[start:start + 8]})
+
+            answer = "".join(answer_parts).strip()
+            final_answer = self.graph.finalize_answer(answer, contexts)
+            if not answer_parts and final_answer:
+                # No upstream token was emitted (no context or empty answer);
+                # still emit the guardrail answer through the same token event.
+                for start in range(0, len(final_answer), 8):
+                    yield sse("token", {"text": final_answer[start:start + 8]})
+
+            for citation in self.graph.citations_for(final_answer, contexts):
                 yield sse("citation", citation.model_dump(exclude_none=True))
             yield sse("done", {})
         except Exception as exc:

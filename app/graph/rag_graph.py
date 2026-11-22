@@ -59,8 +59,9 @@ class RAGGraph:
     def _generate(self, state: RAGState) -> dict:
         contexts = state.get("contexts") or []
         question = state.get("question") or ""
-        if not contexts:
-            return {"answer": "我在已发布文章里没有找到足够的信息来回答这个问题。"}
+        # Let the model answer greetings/identity/general capability questions
+        # even when retrieval is empty. The prompt still forbids inventing blog
+        # facts when there is no supporting context.
         return {"answer": self.llm.complete(question, contexts)}
 
     def _validate_citations(self, state: RAGState) -> dict:
@@ -92,9 +93,24 @@ class RAGGraph:
         contexts = state.get("contexts") or []
         if not answer:
             answer = "这个问题暂时无法回答，请换一种问法。"
-        if not contexts:
-            answer = "我在已发布文章里没有找到足够的信息来回答这个问题。"
         return {"answer": answer, "citations": state.get("citations") or []}
+
+    def retrieve_contexts(self, question: str) -> list[RetrievedChunk]:
+        """Run the rewrite/retrieve stages for the streaming path."""
+        state: RAGState = {"question": question}
+        state.update(self._rewrite(state))
+        state.update(self._retrieve(state))
+        return state.get("contexts") or []
+
+    def citations_for(self, answer: str, contexts: list[RetrievedChunk]) -> list[Citation]:
+        state: RAGState = {"answer": answer, "contexts": contexts}
+        state.update(self._validate_citations(state))
+        return state.get("citations") or []
+
+    def finalize_answer(self, answer: str, contexts: list[RetrievedChunk]) -> str:
+        state: RAGState = {"answer": answer, "contexts": contexts}
+        state.update(self._guardrail(state))
+        return state.get("answer") or ""
 
     def run(self, question: str) -> RAGState:
         return self.graph.invoke({"question": question})
