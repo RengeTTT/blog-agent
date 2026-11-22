@@ -33,7 +33,7 @@ class ChunkRecord:
     anchor: str | None = None
 
     def to_metadata(self) -> dict[str, Any]:
-        return {
+        metadata = {
             "doc_id": self.doc_id,
             "post_id": self.post_id,
             "title": self.title,
@@ -41,5 +41,8 @@ class ChunkRecord:
             "section": self.section,
             "updated_at": self.updated_at,
             "content_hash": self.content_hash,
-            "anchor": self.anchor,
         }
+        # RedisVL rejects None values in Redis Hash writes; omit empty anchors.
+        if self.anchor is not None:
+            metadata["anchor"] = self.anchor
+        return metadata
