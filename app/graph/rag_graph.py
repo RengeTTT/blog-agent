@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
 import re
-from typing import TypedDict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -10,7 +13,21 @@ from app.repositories.vector_repository import VectorRepository
 from app.schemas.chat import Citation
 from app.schemas.documents import RetrievedChunk
 
+logger = logging.getLogger(__name__)
+
 _CITATION_RE = re.compile(r"\[(\d+)\]")
+
+
+@dataclass(frozen=True)
+class GraphEvent:
+    """One pipeline event for the SSE layer.
+
+    The graph owns status/token/citation/usage; AgentService owns
+    meta/done/error and the HTTP/SSE boundary.
+    """
+
+    kind: Literal["status", "token", "citation", "usage"]
+    data: dict
 
 
 class RAGState(TypedDict, total=False):
@@ -111,6 +128,72 @@ class RAGGraph:
         state: RAGState = {"answer": answer, "contexts": contexts}
         state.update(self._guardrail(state))
         return state.get("answer") or ""
+
+    def stream_answer(
+        self,
+        question: str,
+        request_id: str | None = None,
+    ) -> Iterator[GraphEvent]:
+        """Run the full pipeline for the streaming entry.
+
+        rewrite -> retrieve -> generate (stream) -> validate_citations ->
+        guardrail. The SSE layer only wraps these events with meta/done/error.
+        """
+        state: RAGState = {"question": question}
+        state.update(self._rewrite(state))
+        contexts = self._retrieve(state).get("contexts") or []
+
+        answer_parts: list[str] = []
+        thinking = False
+        stream_failed = False
+        usage = None
+
+        try:
+            for delta in self.llm.stream_complete(question, contexts):
+                if delta.kind == "reasoning":
+                    if not thinking:
+                        thinking = True
+                        yield GraphEvent("status", {"stage": "thinking"})
+                    continue
+                if delta.kind == "usage":
+                    usage = delta.usage
+                    continue
+                if not delta.text:
+                    continue
+                if thinking:
+                    thinking = False
+                answer_parts.append(delta.text)
+                yield GraphEvent("token", {"text": delta.text})
+        except Exception as exc:
+            stream_failed = True
+            logger.info(
+                "llm stream unavailable requestId=%s error=%s; falling back",
+                request_id,
+                type(exc).__name__,
+            )
+
+        answer = "".join(answer_parts).strip()
+        used_fallback = False
+        if not answer:
+            used_fallback = True
+            answer = self.llm.complete(question, contexts)
+
+        # Keep SPEC F-09 order: validate before guardrail. The guardrail only
+        # replaces an empty answer, so non-empty answers keep their citations.
+        citations = self.citations_for(answer, contexts)
+        final_answer = self.finalize_answer(answer, contexts)
+
+        if used_fallback and final_answer:
+            for start in range(0, len(final_answer), 8):
+                yield GraphEvent("token", {"text": final_answer[start:start + 8]})
+
+        for citation in citations:
+            yield GraphEvent("citation", citation.model_dump(exclude_none=True))
+
+        # Never fabricate usage: only forward what the provider actually sent,
+        # and only when the answer did not come from the non-stream fallback.
+        if usage is not None and not stream_failed and not used_fallback:
+            yield GraphEvent("usage", usage.model_dump())
 
     def run(self, question: str) -> RAGState:
         return self.graph.invoke({"question": question})

@@ -22,6 +22,11 @@ class ValidationAppError(AppError):
         super().__init__(400, message)
 
 
+class UnsupportedMediaTypeError(AppError):
+    def __init__(self, message: str = "unsupported media type") -> None:
+        super().__init__(415, message)
+
+
 class ServiceUnavailableError(AppError):
     def __init__(self, message: str = "service unavailable") -> None:
         super().__init__(503, message)

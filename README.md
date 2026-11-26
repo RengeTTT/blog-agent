@@ -1,7 +1,7 @@
 # blog-agent
 
 > 独立 RAG Agent 项目，与 `blog-nginx` 解耦。  
-> 当前状态：**FastAPI 内部 Agent 已实现，等待验收**；未接 Java BFF、未公开、未创建 Git 仓库。
+> 当前状态：**聊天/SSE 全流程已实现**；Java BFF 已接入，生产静态页已上线；SPEC/API 0.2.0 已按当前标准重写。本轮不改索引和前端。
 
 ## 文档
 
@@ -72,6 +72,9 @@ blog-agent/
 `text-embedding-v4`（LlamaIndex OpenAI-compatible）。LLM 支持 `fake` / `openai`；
 百度等兼容接口统一使用 `LLM_PROVIDER=openai`，通过 `LLM_BASE_URL`、`LLM_MODEL`、
 `LLM_API_KEY` 配置，不使用单独的 `baidu` provider。
+
+流式默认请求 `stream_options.include_usage` 以获取 usage；网关不支持时设
+`LLM_STREAM_INCLUDE_USAGE=false`，回答仍可流式但不发送 usage。非流式回退不发送 usage。
 
 ## 生产 Embedding（DashScope · LlamaIndex）
 
@@ -151,8 +154,8 @@ cd F:\AI-Tools\test\proj2\blog-agent
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-当前结果：**12 passed**。  
-测试覆盖：切块、published 过滤、增量/全量入库、stale 删除、LangGraph 回答/引用/拒答、内部 token、参数校验、SSE 契约。
+当前结果：**27 passed**。  
+测试覆盖：切块、published 过滤、增量/全量入库、stale 删除、RAGGraph 全流程/引用/通用问题/流式回退、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
 
 ## 入库
 
@@ -183,10 +186,10 @@ docker compose logs -f agent
 ## 当前限制
 
 - 生产静态页 `html/js/chat-bot.js` 已通过 Java BFF 调用本 Agent；本次不接 Nuxt。
-- Java BFF 已实现但默认关闭，尚未完成真实 Agent/Redis/Nginx 联调。
-- Embedding 已选型 DashScope `text-embedding-v4`（LlamaIndex OpenAI-compatible）；
-  真实 API Key/端点仍需你提供并验证；LLM 供应商仍待定。
-- 真实 Redis Vector 集成未在本机执行。
+- Java BFF 已接入并启用；本轮只改 Agent 聊天/SSE，不改 BFF 生产代码、前端和索引。
+- Embedding 已选型 DashScope `text-embedding-v4`（LlamaIndex OpenAI-compatible），真实 endpoint/key 由部署环境变量提供；LLM 使用 OpenAI-compatible provider，具体厂商/模型由 `LLM_*` 环境变量决定。
+- 真实 Redis Vector 集成未在本机执行，需在服务器验证 `MODULE LIST` / `FT._LIST`。
+- 本轮未完成：索引 metadata（`published`/`published_at`）、heading `anchor`、可观测性/性能预算；这些需要单独阶段。
 - 不执行 Git 初始化/提交；由项目负责人完成。
 
 ## 相关项目

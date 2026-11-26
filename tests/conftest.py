@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
-from app.clients.embeddings import FakeEmbeddingProvider
-from app.clients.llm import FakeLLM
-from app.core.config import Settings
-from app.main import create_app
-from app.repositories.vector_repository import InMemoryVectorRepository
-from app.schemas.documents import ChunkRecord
-from app.services.agent_service import AgentService
+# app.main builds a module-level app for uvicorn; keep unit tests off Redis and
+# real providers even when the developer's local .env points at redis-vector.
+os.environ["VECTOR_BACKEND"] = "memory"
+os.environ["LLM_PROVIDER"] = "fake"
+os.environ["EMBEDDING_PROVIDER"] = "fake"
+
+from app.clients.embeddings import FakeEmbeddingProvider  # noqa: E402
+from app.clients.llm import FakeLLM  # noqa: E402
+from app.core.config import Settings  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.repositories.vector_repository import InMemoryVectorRepository  # noqa: E402
+from app.schemas.documents import ChunkRecord  # noqa: E402
+from app.services.agent_service import AgentService  # noqa: E402
 
 TOKEN = "test-internal-token"
 

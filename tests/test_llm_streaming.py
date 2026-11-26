@@ -20,6 +20,7 @@ class _Handler(BaseHTTPRequestHandler):
             'data: {"choices":[{"delta":{"reasoning_content":"思考"}}]}\n\n',
             'data: {"choices":[{"delta":{"content":"你"}}]}\n\n',
             'data: {"choices":[{"delta":{"content":"好"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n',
             "data: [DONE]\n\n",
         ]
         body = "".join(chunks).encode()
@@ -65,6 +66,24 @@ def test_openai_compatible_streaming(llm_stub) -> None:
         ("reasoning", "思考"),
         ("content", "你"),
         ("content", "好"),
+        ("usage", ""),
     ]
+    assert chunks[-1].usage is not None
+    assert chunks[-1].usage.totalTokens == 15
     assert requests and requests[0]["stream"] is True
     assert requests[0]["model"] == "test-model"
+    assert requests[0]["stream_options"] == {"include_usage": True}
+
+
+def test_openai_compatible_can_disable_usage_option(llm_stub) -> None:
+    base_url, requests = llm_stub
+    llm = OpenAICompatibleLLM(base_url, "sk-test", "test-model", include_usage=False)
+    chunks = list(llm.stream_complete("问题", []))
+
+    assert requests and "stream_options" not in requests[0]
+    assert [(chunk.kind, chunk.text) for chunk in chunks] == [
+        ("reasoning", "思考"),
+        ("content", "你"),
+        ("content", "好"),
+        ("usage", ""),
+    ]

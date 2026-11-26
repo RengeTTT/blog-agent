@@ -6,8 +6,9 @@ from app.clients.embeddings import FakeEmbeddingProvider
 from app.clients.llm import FakeLLM, StreamDelta
 from app.main import create_app
 from app.repositories.vector_repository import InMemoryVectorRepository
+from app.schemas.chat import UsageEvent
 from app.services.agent_service import AgentService
-from tests.conftest import TOKEN, make_settings
+from tests.conftest import TOKEN, make_settings, seed
 
 
 def test_health_and_ready(client):
@@ -87,3 +88,100 @@ def test_chat_stream_reports_thinking_status():
     assert '"stage":"thinking"' in body
     assert "event: token" in body
     assert "这是回答" in body
+
+
+class _UsageLLM(FakeLLM):
+    def stream_complete(self, question, contexts):
+        yield StreamDelta("reasoning", "思考中")
+        yield StreamDelta("content", "这是回答[1]")
+        yield StreamDelta(
+            "usage",
+            "",
+            UsageEvent(promptTokens=12, completionTokens=4, totalTokens=16),
+        )
+
+
+class _NotReadyLLM(FakeLLM):
+    def ready(self) -> bool:
+        return False
+
+
+def _app_with(llm, *, seed_data: bool = True):
+    settings = make_settings()
+    embeddings = FakeEmbeddingProvider(settings.embedding_dim)
+    vectors = InMemoryVectorRepository(embeddings)
+    if seed_data:
+        seed(vectors, embeddings)
+    agent = AgentService(settings, vectors, llm)
+    return create_app(settings, embeddings=embeddings, vectors=vectors, llm=llm, agent=agent)
+
+
+def _event_names(body: str) -> list[str]:
+    return [line[7:].strip() for line in body.splitlines() if line.startswith("event:")]
+
+
+def test_chat_stream_event_order_with_usage():
+    app = _app_with(_UsageLLM())
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            headers={"X-Internal-Token": TOKEN, "Accept": "text/event-stream"},
+            json={"message": "这个博客主要写什么？"},
+        ) as response:
+            body = "".join(response.iter_text())
+
+    events = _event_names(body)
+    assert events[0] == "meta"
+    assert events[-1] == "done"
+    assert "status" in events
+    assert events.index("status") < events.index("token")
+    token_pos = max(index for index, event in enumerate(events) if event == "token")
+    assert events.index("citation") > token_pos
+    assert events.index("usage") > events.index("citation")
+    assert events.index("usage") < events.index("done")
+    assert '"totalTokens":16' in body
+
+
+def test_chat_requires_json_content_type(client):
+    response = client.post(
+        "/v1/chat/stream",
+        headers={"X-Internal-Token": TOKEN, "Content-Type": "text/plain"},
+        content='{"message":"你好"}',
+    )
+    assert response.status_code == 415
+    assert response.json() == {"code": 415, "message": "unsupported media type"}
+
+
+def test_chat_rejects_wrong_method(client):
+    response = client.get("/v1/chat/stream")
+    assert response.status_code == 405
+    assert response.json() == {"code": 405, "message": "method not allowed"}
+
+
+def test_readyz_reports_llm_unavailable():
+    settings = make_settings()
+    embeddings = FakeEmbeddingProvider(settings.embedding_dim)
+    vectors = InMemoryVectorRepository(embeddings)
+    llm = _NotReadyLLM()
+    agent = AgentService(settings, vectors, llm)
+    app = create_app(settings, embeddings=embeddings, vectors=vectors, llm=llm, agent=agent)
+
+    with TestClient(app) as client:
+        response = client.get("/readyz")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready", "reason": "llm_unavailable"}
+
+
+def test_chat_returns_503_when_not_ready():
+    app = _app_with(_NotReadyLLM())
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            headers={"X-Internal-Token": TOKEN},
+            json={"message": "你好"},
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {"code": 503, "message": "service unavailable"}

@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "deepseek-chat"
     llm_timeout_seconds: float = 60.0
+    llm_stream_include_usage: bool = True
 
     internal_token: str = Field(default="dev-internal-token", alias="X_INTERNAL_TOKEN")
     max_message_chars: int = 500

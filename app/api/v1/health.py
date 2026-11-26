@@ -16,9 +16,10 @@ def healthz() -> dict:
 
 @router.get("/readyz")
 def readyz(agent: AgentService = Depends(get_agent)):
-    if agent.ready():
+    reason = agent.readiness_reason()
+    if reason is None:
         return {"status": "ready"}
     return JSONResponse(
         status_code=503,
-        content={"status": "not_ready", "reason": "dependency_unavailable"},
+        content={"status": "not_ready", "reason": reason},
     )

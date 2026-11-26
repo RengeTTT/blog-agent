@@ -1,7 +1,7 @@
 # blog-agent · 部署与运维规范
 
-> **版本**：0.1.0  
-> **状态**：Draft，等待项目负责人评审  
+> **版本**：0.2.0  
+> **状态**：已评审生效（2026-11-26）  
 > **约束级别**：Normative。部署实现必须与本文件及 `SPEC.md` 一致。
 
 ## 1. 部署边界
@@ -41,9 +41,10 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 | `RAG_REDIS_PASSWORD` | 是 | Redis Vector 密码；不进 Git |
 | `X_INTERNAL_TOKEN` | 是 | Agent 内部调用 token；不进 Git/日志 |
 | `LLM_PROVIDER` | 是（真实 LLM） | `fake` / `openai`；百度等兼容接口使用 `openai` |
-| `LLM_BASE_URL` | TBD | LLM（生成）OpenAI-compatible base URL；代码会自动追加 `/chat/completions` |
-| `LLM_API_KEY` | TBD | LLM（生成）密钥；不进 Git/日志 |
-| `LLM_MODEL` | TBD | 生成模型 |
+| `LLM_BASE_URL` | 是（真实 LLM） | LLM（生成）OpenAI-compatible base URL；代码会自动追加 `/chat/completions` |
+| `LLM_API_KEY` | 是（真实 LLM） | LLM（生成）密钥；不进 Git/日志 |
+| `LLM_MODEL` | 是（真实 LLM） | 生成模型 |
+| `LLM_STREAM_INCLUDE_USAGE` | 否 | 默认 `true`：流式请求 `stream_options.include_usage`；网关不支持时设 `false`，回答仍流式但不发 usage |
 | `EMBEDDING_PROVIDER` | 是（生产） | `dashscope` / `openai`；本地测试可用 `fake` / `local` |
 | `EMBEDDING_MODEL` | 是（生产） | `text-embedding-v4` |
 | `EMBEDDING_BASE_URL` | 是（生产） | DashScope OpenAI-compatible 地址，必须以 `/compatible-mode/v1` 结尾 |
@@ -221,8 +222,8 @@ docker compose exec agent python -m app.rag.ingest --incremental
 
 - 镜像：保留上一个 `blog-agent` 镜像 tag；`docker compose up -d --no-deps agent` 回滚。
 - 索引：切换回旧索引名；旧索引在验证期内不删除。
-- 配置：保留上一版 `.env`/Secret 引用；不要在回滚时改变 Redis 实例。
-- 本阶段没有生产流量；回滚不影响博客。
+- 配置：保留上一版 `.env`/Secret 引用；不要在回滚时改变 Redis 实例。若网关拒绝 `stream_options`，先设 `LLM_STREAM_INCLUDE_USAGE=false` 并重启 Agent，不要把 usage 失败当成回答失败。
+- 生产静态页已有流量；本轮只回滚 Agent 镜像，不影响 Java BFF、前端和索引，也没有数据迁移。
 
 ## 11. 与博客/Java 的边界
 
@@ -252,8 +253,9 @@ docker compose exec agent python -m app.rag.ingest --incremental
 - [ ] 全量/增量入库成功。
 - [ ] 6 篇已发布进入索引，草稿不进入。
 - [ ] 更新/删除/草稿转换同步。
-- [ ] SSE 契约通过。
-- [ ] citation 可打开且只来自检索结果。
+- [ ] SSE 顺序/终止语义通过：`meta → status? → token* → citation* → usage? → done`；`error` 终止。
+- [ ] usage 有则发、无则省略；415/405 与 `/readyz` 的稳定 reason 符合 API。
+- [ ] 通用问题可直接回答；博客事实无检索依据时不编造；citation 可打开且只来自检索结果。
 - [ ] 日志无密钥/完整问题/回答。
 - [ ] 可回滚镜像和索引。
 - [ ] 未修改 `blog-nginx`。

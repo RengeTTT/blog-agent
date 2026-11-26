@@ -7,13 +7,15 @@ from typing import Iterator, Literal, Protocol
 import httpx
 
 from app.core.config import Settings
+from app.schemas.chat import UsageEvent
 from app.schemas.documents import RetrievedChunk
 
 
 @dataclass(frozen=True)
 class StreamDelta:
-    kind: Literal["reasoning", "content"]
-    text: str
+    kind: Literal["reasoning", "content", "usage"]
+    text: str = ""
+    usage: UsageEvent | None = None
 
 
 class LLMProvider(Protocol):
@@ -52,11 +54,19 @@ class FakeLLM:
 
 
 class OpenAICompatibleLLM:
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float = 60.0,
+        include_usage: bool = True,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
+        self.include_usage = include_usage
 
     def ready(self) -> bool:
         return bool(self.api_key)
@@ -105,17 +115,20 @@ class OpenAICompatibleLLM:
     def stream_complete(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[StreamDelta]:
         if not self.api_key:
             raise RuntimeError("LLM_PROVIDER=openai requires LLM_API_KEY")
+        body: dict = {
+            "model": self.model,
+            "messages": self._messages(question, contexts),
+            "temperature": 0.2,
+            "stream": True,
+        }
+        if self.include_usage:
+            body["stream_options"] = {"include_usage": True}
         with httpx.Client(timeout=self.timeout) as client:
             with client.stream(
                 "POST",
                 f"{self.base_url}/chat/completions",
                 headers=self._headers(),
-                json={
-                    "model": self.model,
-                    "messages": self._messages(question, contexts),
-                    "temperature": 0.2,
-                    "stream": True,
-                },
+                json=body,
             ) as response:
                 response.raise_for_status()
                 for line in response.iter_lines():
@@ -125,6 +138,21 @@ class OpenAICompatibleLLM:
                     if not payload or payload == "[DONE]":
                         continue
                     data = json.loads(payload)
+                    usage = data.get("usage")
+                    if isinstance(usage, dict):
+                        prompt = usage.get("prompt_tokens")
+                        completion = usage.get("completion_tokens")
+                        total = usage.get("total_tokens")
+                        if all(isinstance(v, int) for v in (prompt, completion, total)):
+                            yield StreamDelta(
+                                "usage",
+                                "",
+                                UsageEvent(
+                                    promptTokens=prompt,
+                                    completionTokens=completion,
+                                    totalTokens=total,
+                                ),
+                            )
                     choices = data.get("choices") or []
                     if not choices:
                         continue
@@ -149,5 +177,6 @@ def build_llm(settings: Settings) -> LLMProvider:
             settings.llm_api_key,
             settings.llm_model,
             settings.llm_timeout_seconds,
+            settings.llm_stream_include_usage,
         )
     raise ValueError(f"unsupported LLM provider: {settings.llm_provider}")

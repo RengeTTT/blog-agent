@@ -22,8 +22,12 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(_request: Request, exc: StarletteHTTPException):
-        message = "not found" if exc.status_code == 404 else "request failed"
+        messages = {
+            404: "not found",
+            405: "method not allowed",
+            415: "unsupported media type",
+        }
         return JSONResponse(
             status_code=exc.status_code,
-            content={"code": exc.status_code, "message": message},
+            content={"code": exc.status_code, "message": messages.get(exc.status_code, "request failed")},
         )

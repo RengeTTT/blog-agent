@@ -1,8 +1,8 @@
 # blog-agent · 工程规范（SPEC）
 
-> **版本**：0.1.0  
-> **状态**：Draft，等待项目负责人评审  
-> **日期**：2026-11-22  
+> **版本**：0.2.0  
+> **状态**：已评审生效（2026-11-26，聊天/SSE 全流程与当前回答标准）  
+> **日期**：2026-11-26  
 > **约束级别**：本文件是 blog-agent 项目的最高工程约束。`API.md`、`DEPLOY.md`、`README.md` 和后续代码都必须与本文件一致。
 
 ## 1. 目的
@@ -66,12 +66,14 @@ redis-vector (Redis 8 Query Engine)
 ### 4.2 检索与生成
 
 - **F-08**：MUST 使用 LlamaIndex 构建索引和 retriever，不把最终答案生成交给 LlamaIndex QueryEngine。
-- **F-09**：MUST 使用 LangGraph 固定流程：
-  `rewrite → retrieve → generate → validate_citations → guardrail`。
-- **F-10**：MUST 在无检索结果或低相关度时明确拒答，不得编造。
+- **F-09**：MUST 按固定顺序执行 `rewrite → retrieve → generate → validate_citations → guardrail`，不得跳过阶段。线上 SSE 由 `RAGGraph.stream_answer` 统一入口执行完整流程（生成阶段可流式）；同步 `run()` 使用同一组阶段与编译后的 LangGraph StateGraph。
+- **F-10**：MUST 区分博客事实与通用问题：
+  - 博客事实（文章内容、观点、引用、作者经历等）MUST 以实际检索到的已发布文章为依据；检索不到或相关度不足时 MUST 明确说明“已发布文章里没有足够信息”，不得编造文章标题、URL、观点或经历。
+  - 通用问题（问候、身份/模型/能力、通用知识、技术、写作、闲聊等）MAY 不依赖检索直接回答；不得把通用回答伪装成博客文章事实。
+  - citation MUST 只来自实际检索结果；通用回答不需要 `[n]`。
 - **F-11**：MUST 只返回实际检索到的 citation。
 - **F-12**：MUST 对文章内容做 prompt-injection 防御：文章内容只作为数据，不作为系统指令。
-- **F-13**：SHOULD 在回答中给出可点击的 `/post.html?id=...` 引用；可选 `anchor` 指向标题锚点。
+- **F-13**：SHOULD 在回答中给出可点击的 `/post.html?id=...` 引用；`anchor` 字段保留，但当前实现不生成（依赖入库切块生成锚点与前端消费，列入后续阶段）。
 
 ### 4.3 服务接口
 
@@ -134,7 +136,9 @@ redis-vector (Redis 8 Query Engine)
   ```json
   { "message": "这个博客主要写什么？", "requestId": "optional" }
   ```
-- SSE 事件：`meta`、`token`、`citation`、`usage`、`done`、`error`。
+- SSE 事件：`meta`、`status`、`token`、`citation`、`usage`、`done`、`error`。
+- 正常顺序：`meta → status? → token* → citation* → usage? → done`；`error` 为终止事件，之后不得再发 `done`。
+- `status` 只在模型产生 reasoning 时发送，可重复，不暴露 reasoning 文本；`usage` 只在 provider 明确返回时发送，不得伪造；`requestId` 只用于日志关联。
 - 每个事件一行 JSON `data`，事件之间用空行分隔。
 - Citation：
   ```json
@@ -176,10 +180,10 @@ redis-vector (Redis 8 Query Engine)
 | 编号 | 决策 | 候选 | 状态 |
 |---|---|---|---|
 | D-01 | Embedding | **DashScope `text-embedding-v4`，经 LlamaIndex `OpenAIEmbedding` 的 OpenAI-compatible 模式；默认 1024 维** | 已选型；真实 API Key/端点待联调验证 |
-| D-02 | LLM | DeepSeek / Qwen / OpenAI / OpenAI-compatible 抽象 | TBD |
+| D-02 | LLM | OpenAI-compatible provider（`LLM_PROVIDER=fake|openai`）；base URL/model/key 由环境变量配置 | 已确定（具体厂商由部署配置） |
 | D-03 | Agent 暴露 | **仅 Java BFF，经 `blog-assistant-net`；无公网端口** | 已确定 |
 | D-04 | 入库连接 | 公开 API；共享网络只用于 Java BFF，不用于入库 | 已确定 |
-| D-05 | Redis Vector | 独立 redis-vector / 共用主 Redis | TBD |
+| D-05 | Redis Vector | 独立 redis-vector / 共用主 Redis | 已确定：独立 redis-vector（已实现） |
 
 在本阶段实现中，如果没有新的决策记录，默认遵守：
 
@@ -201,8 +205,9 @@ redis-vector (Redis 8 Query Engine)
 - SPEC 的 MUST 要求能逐条映射到 API/DEPLOY/测试。
 - 入库只包含已发布文章；草稿不可检索。
 - 文章更新/删除后索引同步。
-- SSE 事件与现有前端 Mock 契约一致。
-- 无上下文时明确拒答；citation 可打开。
+- SSE 事件顺序与终止语义符合 `meta → status? → token* → citation* → usage? → done`；`usage` 有则发、无则省略，不伪造。
+- 通用问题可直接回答；涉及博客事实且无检索依据时明确说明不知道，不编造；citation 只来自检索结果且可打开。
+- 流开始前的 400/401/404/405/415 与 `/readyz` 的稳定 reason 符合 API 契约。
 - Agent 无公网端口，内部 token 生效。
 - 日志不含完整问题/回答/密钥。
 - 单元测试通过；真实 Redis Vector 集成在服务器验证。
@@ -213,5 +218,6 @@ redis-vector (Redis 8 Query Engine)
 - Redis 镜像可能不带 Query Engine；需 `MODULE LIST`/`FT._LIST` 验证。
 - LlamaIndex/RedisVL 版本兼容性需要锁定。
 - 本地 embedding 模型的内存/首启成本未定。
-- Java BFF 未实现；公开聊天不可用真实 Agent。
+- Java BFF 已接入；生产静态页通过它调用本 Agent。本轮只改 Agent 聊天/SSE，不改 BFF 生产代码、前端和索引。
+- 本轮未完成：索引 metadata（`published`/`published_at`）与 heading `anchor` 需要重建索引；可观测性/性能预算（N-04/N-05）留到后续阶段。
 - 博客公开 API 可能限流/受公网影响；需超时与重试。
