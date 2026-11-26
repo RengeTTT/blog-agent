@@ -1,7 +1,7 @@
 # blog-agent · API 规范
 
-> **版本**：0.2.0  
-> **状态**：已评审生效（2026-11-26）  
+> **版本**：0.3.0  
+> **状态**：已评审生效（2026-11-26，短期会话上下文）  
 > **服务名**：blog-agent  
 > **约束级别**：Normative。代码实现必须与本文件及 `SPEC.md` 一致。  
 > **部署边界**：内部服务，无公网端口；经 Java BFF 调用。
@@ -54,7 +54,8 @@ X-Internal-Token: <token>
 ```json
 {
   "message": "这个博客主要写什么？",
-  "requestId": "optional-request-id"
+  "requestId": "optional-request-id",
+  "history": []
 }
 ```
 
@@ -64,8 +65,9 @@ X-Internal-Token: <token>
 |---|---|---|---|
 | `message` | string | 是 | 去除首尾空白后 1–500 字符 |
 | `requestId` | string | 否 | 调用方请求 ID；≤128 字符；缺省由服务生成 |
+| `history` | array | 否 | 仅 Java BFF 注入的短期轮次；≤12 条，role=user/assistant，单条 ≤2000 字符；浏览器不直接提交 |
 
-不支持 `conversationId`、历史消息、用户 ID 或浏览器 Cookie。当前没有多轮会话。
+Agent 不保存会话；浏览器不支持客户端 `conversationId`/`history`；Java BFF 可在内部注入 `history` 用于同一会话的短期上下文。长期记忆不在本阶段。
 
 ### 3.1.1 回答策略（当前标准）
 
@@ -290,7 +292,7 @@ data: {}
 - 新增字段必须向后兼容；删除/改义必须升 API 版本。
 - 当前不提供：
   - 用户登录/匿名 Cookie；
-  - 多轮 conversation history；
+  - Agent 持久化会话/跨会话长期记忆（短期 history 由 BFF 注入）；
   - 流式以外的同步问答接口；
   - 文档上传；
   - 公网直连。

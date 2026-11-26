@@ -62,7 +62,7 @@ def test_parse_sse_frames():
     assert json.loads(payload) == {"text": "你好"}
 
 class _ReasoningLLM(FakeLLM):
-    def stream_complete(self, question, contexts):
+    def stream_complete(self, question, contexts, history=None):
         yield StreamDelta("reasoning", "思考中")
         yield StreamDelta("content", "这是回答")
 
@@ -91,7 +91,7 @@ def test_chat_stream_reports_thinking_status():
 
 
 class _UsageLLM(FakeLLM):
-    def stream_complete(self, question, contexts):
+    def stream_complete(self, question, contexts, history=None):
         yield StreamDelta("reasoning", "思考中")
         yield StreamDelta("content", "这是回答[1]")
         yield StreamDelta(
@@ -185,3 +185,42 @@ def test_chat_returns_503_when_not_ready():
 
     assert response.status_code == 503
     assert response.json() == {"code": 503, "message": "service unavailable"}
+
+class _HistoryLLM(FakeLLM):
+    def __init__(self):
+        self.seen_history = None
+        self.rewrite_seen = None
+
+    def rewrite(self, question, history):
+        self.rewrite_seen = (question, len(history))
+        return "Redis AOF 持久化"
+
+    def stream_complete(self, question, contexts, history=None):
+        self.seen_history = history
+        yield StreamDelta("content", "这是连续回答[1]")
+
+
+def test_chat_stream_accepts_bff_history():
+    llm = _HistoryLLM()
+    app = _app_with(llm)
+    with TestClient(app) as client:
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            headers={"X-Internal-Token": TOKEN, "Accept": "text/event-stream"},
+            json={
+                "message": "那 AOF 呢",
+                "history": [
+                    {"role": "user", "content": "Redis 怎么持久化？"},
+                    {"role": "assistant", "content": "RDB 和 AOF。"},
+                ],
+            },
+        ) as response:
+            body = "".join(response.iter_text())
+
+    assert llm.rewrite_seen == ("那 AOF 呢", 2)
+    assert llm.seen_history is not None
+    assert [turn.role for turn in llm.seen_history] == ["user", "assistant"]
+    assert "event: status" in body
+    assert "event: citation" in body
+    assert "这是连续回答" in body

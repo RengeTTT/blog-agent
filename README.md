@@ -1,7 +1,7 @@
 # blog-agent
 
 > 独立 RAG Agent 项目，与 `blog-nginx` 解耦。  
-> 当前状态：**聊天/SSE 全流程已实现**；Java BFF 已接入，生产静态页已上线；SPEC/API 0.2.0 已按当前标准重写。本轮不改索引和前端。
+> 当前状态：**聊天/SSE + 短期会话上下文已实现**；Java BFF 已接入（Compose 启用，生产状态以实际部署为准）；SPEC/API/DEPLOY 0.3.0。长期记忆和索引 metadata 尚未做。
 
 ## 文档
 
@@ -75,6 +75,9 @@ blog-agent/
 
 流式默认请求 `stream_options.include_usage` 以获取 usage；网关不支持时设
 `LLM_STREAM_INCLUDE_USAGE=false`，回答仍可流式但不发送 usage。非流式回退不发送 usage。
+
+短期会话上下文由 Java BFF 管理（`assistant:conversation:*`，默认 7 天、8 条消息），
+Agent 只接收有界 `history`；可用 `REWRITE_ENABLED=false` 关闭历史感知的查询改写。
 
 ## 生产 Embedding（DashScope · LlamaIndex）
 
@@ -154,8 +157,8 @@ cd F:\AI-Tools\test\proj2\blog-agent
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-当前结果：**27 passed**。  
-测试覆盖：切块、published 过滤、增量/全量入库、stale 删除、RAGGraph 全流程/引用/通用问题/流式回退、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
+当前结果：**30 passed**。  
+测试覆盖：切块、published 过滤、增量/全量入库、stale 删除、RAGGraph 全流程/引用/通用问题/流式回退、**短期 history 与 query rewrite**、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
 
 ## 入库
 
@@ -189,6 +192,7 @@ docker compose logs -f agent
 - Java BFF 已接入并启用；本轮只改 Agent 聊天/SSE，不改 BFF 生产代码、前端和索引。
 - Embedding 已选型 DashScope `text-embedding-v4`（LlamaIndex OpenAI-compatible），真实 endpoint/key 由部署环境变量提供；LLM 使用 OpenAI-compatible provider，具体厂商/模型由 `LLM_*` 环境变量决定。
 - 真实 Redis Vector 集成未在本机执行，需在服务器验证 `MODULE LIST` / `FT._LIST`。
+- 短期会话上下文由 BFF 注入；Agent 不持久化会话，也没有跨会话长期记忆（Phase 2）或摘要/compaction（Phase 3）。
 - 本轮未完成：索引 metadata（`published`/`published_at`）、heading `anchor`、可观测性/性能预算；这些需要单独阶段。
 - 不执行 Git 初始化/提交；由项目负责人完成。
 

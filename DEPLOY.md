@@ -1,7 +1,7 @@
 # blog-agent · 部署与运维规范
 
-> **版本**：0.2.0  
-> **状态**：已评审生效（2026-11-26）  
+> **版本**：0.3.0  
+> **状态**：已评审生效（2026-11-26，短期会话上下文）  
 > **约束级别**：Normative。部署实现必须与本文件及 `SPEC.md` 一致。
 
 ## 1. 部署边界
@@ -45,6 +45,7 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 | `LLM_API_KEY` | 是（真实 LLM） | LLM（生成）密钥；不进 Git/日志 |
 | `LLM_MODEL` | 是（真实 LLM） | 生成模型 |
 | `LLM_STREAM_INCLUDE_USAGE` | 否 | 默认 `true`：流式请求 `stream_options.include_usage`；网关不支持时设 `false`，回答仍流式但不发 usage |
+| `REWRITE_ENABLED` | 否 | 默认 `true`：有 BFF 注入的 history 时，用 LLM 生成独立检索 query；失败/关闭时回退原问题 |
 | `EMBEDDING_PROVIDER` | 是（生产） | `dashscope` / `openai`；本地测试可用 `fake` / `local` |
 | `EMBEDDING_MODEL` | 是（生产） | `text-embedding-v4` |
 | `EMBEDDING_BASE_URL` | 是（生产） | DashScope OpenAI-compatible 地址，必须以 `/compatible-mode/v1` 结尾 |

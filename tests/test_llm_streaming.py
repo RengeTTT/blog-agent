@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from app.clients.llm import OpenAICompatibleLLM
+from app.schemas.chat import HistoryTurn
 from app.schemas.documents import RetrievedChunk
 
 
@@ -87,3 +88,24 @@ def test_openai_compatible_can_disable_usage_option(llm_stub) -> None:
         ("content", "好"),
         ("usage", ""),
     ]
+
+def test_streaming_includes_history_messages(llm_stub) -> None:
+    base_url, requests = llm_stub
+    llm = OpenAICompatibleLLM(base_url, "sk-test", "test-model")
+    history = [
+        HistoryTurn(role="user", content="上一个问题"),
+        HistoryTurn(role="assistant", content="上一个回答"),
+    ]
+
+    list(llm.stream_complete("新问题", [], history))
+
+    messages = requests[0]["messages"]
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert messages[1]["content"] == "上一个问题"
+    assert messages[2]["content"] == "上一个回答"
+    assert messages[-1]["content"].startswith("问题：新问题")

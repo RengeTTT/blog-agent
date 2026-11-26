@@ -34,7 +34,7 @@ def chat_stream(
         raise ServiceUnavailableError()
 
     return StreamingResponse(
-        agent.stream_sse(message, payload.requestId),
+        agent.stream_sse(message, payload.requestId, payload.history),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",

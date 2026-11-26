@@ -2,7 +2,7 @@ from app.clients.embeddings import FakeEmbeddingProvider
 from app.clients.llm import FakeLLM, StreamDelta
 from app.graph.rag_graph import RAGGraph
 from app.repositories.vector_repository import InMemoryVectorRepository
-from app.schemas.chat import UsageEvent
+from app.schemas.chat import HistoryTurn, UsageEvent
 from app.schemas.documents import ChunkRecord
 
 
@@ -33,7 +33,7 @@ def build_graph(llm=None) -> RAGGraph:
 
 
 class _StreamingLLM(FakeLLM):
-    def stream_complete(self, question, contexts):
+    def stream_complete(self, question, contexts, history=None):
         yield StreamDelta("reasoning", "思考中")
         yield StreamDelta("content", "回答[1]")
         yield StreamDelta(
@@ -44,23 +44,23 @@ class _StreamingLLM(FakeLLM):
 
 
 class _FailStreamLLM(FakeLLM):
-    def stream_complete(self, question, contexts):
+    def stream_complete(self, question, contexts, history=None):
         raise RuntimeError("stream unavailable")
 
-    def complete(self, question, contexts):
+    def complete(self, question, contexts, history=None):
         return "回退回答[1]"
 
 
 class _EmptyLLM(FakeLLM):
-    def stream_complete(self, question, contexts):
+    def stream_complete(self, question, contexts, history=None):
         return iter(())
 
-    def complete(self, question, contexts):
+    def complete(self, question, contexts, history=None):
         return ""
 
 
 class _GeneralLLM(FakeLLM):
-    def stream_complete(self, question, contexts):
+    def stream_complete(self, question, contexts, history=None):
         yield StreamDelta("content", "你好，我是 RengeTTT 的助手。")
 
 
@@ -122,3 +122,36 @@ def test_stream_answer_guardrail_emits_fallback_tokens():
     assert "token" in kinds
     assert "citation" not in kinds
     assert "这个问题暂时无法回答" in answer
+
+class _HistoryLLM(FakeLLM):
+    def __init__(self):
+        self.rewrite_calls = []
+        self.seen_history = None
+
+    def rewrite(self, question, history):
+        self.rewrite_calls.append((question, len(history)))
+        return "Redis AOF 持久化"
+
+    def stream_complete(self, question, contexts, history=None):
+        self.seen_history = history
+        yield StreamDelta("content", "回答[1]")
+
+
+def test_stream_answer_rewrites_with_history():
+    llm = _HistoryLLM()
+    graph = build_graph(llm)
+    history = [
+        HistoryTurn(role="user", content="Redis 怎么持久化？"),
+        HistoryTurn(role="assistant", content="RDB 和 AOF。"),
+    ]
+
+    events = list(graph.stream_answer("那 AOF 呢", history, "r-2"))
+    kinds = [event.kind for event in events]
+
+    assert kinds[0] == "status"
+    assert llm.rewrite_calls and llm.rewrite_calls[0][1] == 2
+    assert [turn.role for turn in llm.seen_history] == ["user", "assistant"]
+    assert "citation" in kinds
+    assert "回答[1]" in "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )

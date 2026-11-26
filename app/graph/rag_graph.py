@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.clients.llm import LLMProvider
 from app.repositories.vector_repository import VectorRepository
-from app.schemas.chat import Citation
+from app.schemas.chat import Citation, HistoryTurn
 from app.schemas.documents import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ class GraphEvent:
 class RAGState(TypedDict, total=False):
     question: str
     search_query: str
+    history: list[HistoryTurn]
     contexts: list[RetrievedChunk]
     answer: str
     citations: list[Citation]
@@ -45,10 +46,12 @@ class RAGGraph:
         llm: LLMProvider,
         top_k: int = 6,
         max_context_chunks: int = 8,
+        rewrite_enabled: bool = True,
     ) -> None:
         self.vectors = vectors
         self.llm = llm
         self.top_k = max(1, min(top_k, max_context_chunks))
+        self.rewrite_enabled = rewrite_enabled
         self.graph = self._build()
 
     def _build(self):
@@ -67,7 +70,16 @@ class RAGGraph:
         return graph.compile()
 
     def _rewrite(self, state: RAGState) -> dict:
-        return {"search_query": str(state.get("question", "")).strip()}
+        question = str(state.get("question", "")).strip()
+        history = state.get("history") or []
+        if not history or not self.rewrite_enabled:
+            return {"search_query": question}
+        try:
+            query = self.llm.rewrite(question, history)
+        except Exception as exc:
+            logger.info("query rewrite unavailable error=%s", type(exc).__name__)
+            query = ""
+        return {"search_query": str(query or "").strip() or question}
 
     def _retrieve(self, state: RAGState) -> dict:
         question = state.get("search_query") or state.get("question") or ""
@@ -79,7 +91,7 @@ class RAGGraph:
         # Let the model answer greetings/identity/general capability questions
         # even when retrieval is empty. The prompt still forbids inventing blog
         # facts when there is no supporting context.
-        return {"answer": self.llm.complete(question, contexts)}
+        return {"answer": self.llm.complete(question, contexts, state.get("history"))}
 
     def _validate_citations(self, state: RAGState) -> dict:
         contexts = state.get("contexts") or []
@@ -132,6 +144,7 @@ class RAGGraph:
     def stream_answer(
         self,
         question: str,
+        history: list[HistoryTurn] | None = None,
         request_id: str | None = None,
     ) -> Iterator[GraphEvent]:
         """Run the full pipeline for the streaming entry.
@@ -139,7 +152,11 @@ class RAGGraph:
         rewrite -> retrieve -> generate (stream) -> validate_citations ->
         guardrail. The SSE layer only wraps these events with meta/done/error.
         """
-        state: RAGState = {"question": question}
+        history = history or []
+        state: RAGState = {"question": question, "history": history}
+        if history:
+            # The rewrite/retrieval happens before the first content token.
+            yield GraphEvent("status", {"stage": "thinking"})
         state.update(self._rewrite(state))
         contexts = self._retrieve(state).get("contexts") or []
 
@@ -149,7 +166,7 @@ class RAGGraph:
         usage = None
 
         try:
-            for delta in self.llm.stream_complete(question, contexts):
+            for delta in self.llm.stream_complete(question, contexts, history):
                 if delta.kind == "reasoning":
                     if not thinking:
                         thinking = True
@@ -176,7 +193,7 @@ class RAGGraph:
         used_fallback = False
         if not answer:
             used_fallback = True
-            answer = self.llm.complete(question, contexts)
+            answer = self.llm.complete(question, contexts, history)
 
         # Keep SPEC F-09 order: validate before guardrail. The guardrail only
         # replaces an empty answer, so non-empty answers keep their citations.
@@ -195,5 +212,5 @@ class RAGGraph:
         if usage is not None and not stream_failed and not used_fallback:
             yield GraphEvent("usage", usage.model_dump())
 
-    def run(self, question: str) -> RAGState:
-        return self.graph.invoke({"question": question})
+    def run(self, question: str, history: list[HistoryTurn] | None = None) -> RAGState:
+        return self.graph.invoke({"question": question, "history": history or []})

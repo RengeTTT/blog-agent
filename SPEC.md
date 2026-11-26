@@ -1,7 +1,7 @@
 # blog-agent · 工程规范（SPEC）
 
-> **版本**：0.2.0  
-> **状态**：已评审生效（2026-11-26，聊天/SSE 全流程与当前回答标准）  
+> **版本**：0.3.0  
+> **状态**：已评审生效（2026-11-26，短期会话上下文）  
 > **日期**：2026-11-26  
 > **约束级别**：本文件是 blog-agent 项目的最高工程约束。`API.md`、`DEPLOY.md`、`README.md` 和后续代码都必须与本文件一致。
 
@@ -25,7 +25,7 @@
 - 不直接暴露 Agent；公开聊天入口由 Java BFF 提供，Agent 无公网端口。
 - 不修改生产 Nginx、生产 80/443、博客 Java 业务代码。
 - 不处理 PDF/DOCX/OCR 文档上传。
-- 不实现多轮对话历史。
+- 不实现跨会话长期记忆；同一会话的短期 history 由 Java BFF 注入，Agent 不持久化会话。
 - 不由本 Agent 创建 Git 仓库、提交或配置远端；Git 操作由项目负责人完成。
 
 ## 3. 系统边界
@@ -82,6 +82,7 @@ redis-vector (Redis 8 Query Engine)
 - **F-16**：MUST 校验 `message` 非空且不超过 500 字符。
 - **F-17**：MUST 在流开始前用 HTTP 状态 + `{code,message}` 返回参数/鉴权错误；流开始后用 `event: error` 返回运行时错误。
 - **F-18**：MUST 支持 `X-Internal-Token`；没有有效 token 的请求必须拒绝。
+- **F-19**：MAY 接受 BFF 注入的短期 `history`（最多 12 条，role=user/assistant，单条 ≤2000 字符）；不得接受客户端 `conversationId`，不持久化会话。history 只用于查询改写与生成，不参与 citation。
 
 ## 5. 数据与索引
 
@@ -134,8 +135,9 @@ redis-vector (Redis 8 Query Engine)
 
 - `POST /v1/chat/stream` 请求：
   ```json
-  { "message": "这个博客主要写什么？", "requestId": "optional" }
+  { "message": "这个博客主要写什么？", "requestId": "optional", "history": [] }
   ```
+  `history` 可选，仅由 Java BFF 注入；浏览器不直接调用 Agent。
 - SSE 事件：`meta`、`status`、`token`、`citation`、`usage`、`done`、`error`。
 - 正常顺序：`meta → status? → token* → citation* → usage? → done`；`error` 为终止事件，之后不得再发 `done`。
 - `status` 只在模型产生 reasoning 时发送，可重复，不暴露 reasoning 文本；`usage` 只在 provider 明确返回时发送，不得伪造；`requestId` 只用于日志关联。
@@ -150,7 +152,7 @@ redis-vector (Redis 8 Query Engine)
     "snippet": "optional"
   }
   ```
-- 无用户登录、无会话历史；`requestId` 只用于日志关联。
+- 无用户登录；Agent 不保存会话；短期 `history` 由 BFF 注入，长期记忆不在本阶段；`requestId` 只用于日志关联。
 - 不把博客 admin JWT 暴露给 Agent；Agent 使用独立内部 token。
 
 ## 7. 安全要求
@@ -207,6 +209,7 @@ redis-vector (Redis 8 Query Engine)
 - 文章更新/删除后索引同步。
 - SSE 事件顺序与终止语义符合 `meta → status? → token* → citation* → usage? → done`；`usage` 有则发、无则省略，不伪造。
 - 通用问题可直接回答；涉及博客事实且无检索依据时明确说明不知道，不编造；citation 只来自检索结果且可打开。
+- 短期多轮：BFF 注入 history 后，追问能改写成独立检索 query；无 history 的旧请求行为不变。
 - 流开始前的 400/401/404/405/415 与 `/readyz` 的稳定 reason 符合 API 契约。
 - Agent 无公网端口，内部 token 生效。
 - 日志不含完整问题/回答/密钥。
@@ -219,5 +222,5 @@ redis-vector (Redis 8 Query Engine)
 - LlamaIndex/RedisVL 版本兼容性需要锁定。
 - 本地 embedding 模型的内存/首启成本未定。
 - Java BFF 已接入；生产静态页通过它调用本 Agent。本轮只改 Agent 聊天/SSE，不改 BFF 生产代码、前端和索引。
-- 本轮未完成：索引 metadata（`published`/`published_at`）与 heading `anchor` 需要重建索引；可观测性/性能预算（N-04/N-05）留到后续阶段。
+- 本轮未完成：索引 metadata（`published`/`published_at`）与 heading `anchor` 需要重建索引；长期记忆/会话摘要、可观测性/性能预算（N-04/N-05）留到后续阶段。
 - 博客公开 API 可能限流/受公网影响；需超时与重试。
