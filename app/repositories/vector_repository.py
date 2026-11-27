@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from typing import Protocol
 
 from app.clients.embeddings import EmbeddingProvider
 from app.core.config import Settings
-from app.schemas.documents import ChunkRecord, RetrievedChunk
+from app.schemas.documents import ChunkRecord, ChunkRef, RetrievedChunk
 
 
 class VectorRepository(Protocol):
@@ -24,8 +25,43 @@ class VectorRepository(Protocol):
     def get_doc_hashes(self) -> dict[str, str]:
         ...
 
+    def iter_chunk_refs(self) -> Iterator[ChunkRef]:
+        ...
+
     def retrieve(self, query: str, top_k: int) -> list[RetrievedChunk]:
         ...
+
+
+def _index_prefix(index_name: str) -> str:
+    """Keep the legacy prefix for blog_rag; give every new index its own keys.
+
+    Both indices share one Redis database. RediSearch treats `prefix` as a raw
+    string prefix, so a new prefix like `rag:chunk_blog_rag_v2` would still be
+    swallowed by the old `rag:chunk` index. The new namespace therefore starts
+    with `rag_v2:`, while the legacy name keeps the original prefix so rollback
+    stays readable.
+    """
+    if index_name == "blog_rag":
+        return "rag:chunk"
+    return f"rag_v2:{index_name}:chunk"
+
+
+def _as_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _as_int(value: object) -> int | None:
+    text = _as_text(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -64,6 +100,19 @@ class InMemoryVectorRepository:
     def get_doc_hashes(self) -> dict[str, str]:
         return dict(self._doc_hashes)
 
+    def iter_chunk_refs(self) -> Iterator[ChunkRef]:
+        for chunk in self._chunks.values():
+            yield ChunkRef(
+                node_id=chunk.node_id,
+                doc_id=chunk.doc_id,
+                post_id=chunk.post_id,
+                content_hash=chunk.content_hash,
+                section=chunk.section,
+                anchor=chunk.anchor,
+                published="true" if chunk.published else "false",
+                published_at=chunk.published_at,
+            )
+
     def retrieve(self, query: str, top_k: int) -> list[RetrievedChunk]:
         if not self._chunks:
             return []
@@ -94,13 +143,19 @@ class RedisVectorRepository:
     """LlamaIndex RedisVectorStore adapter. Imports are lazy so fake tests stay light."""
 
     def __init__(self, settings: Settings, embeddings: EmbeddingProvider) -> None:
-        from llama_index.core.schema import TextNode
+        from llama_index.core.schema import (
+            NodeRelationship,
+            RelatedNodeInfo,
+            TextNode,
+        )
         from llama_index.core import VectorStoreIndex
         from llama_index.vector_stores.redis import RedisVectorStore
         from redis import Redis
         from redisvl.schema import IndexSchema
 
         self._TextNode = TextNode
+        self._NodeRelationship = NodeRelationship
+        self._RelatedNodeInfo = RelatedNodeInfo
         self.settings = settings
         self.embeddings = embeddings
         self.redis = Redis.from_url(settings.redis_vector_url, decode_responses=True)
@@ -108,7 +163,7 @@ class RedisVectorRepository:
             {
                 "index": {
                     "name": settings.index_name,
-                    "prefix": "rag:chunk",
+                    "prefix": _index_prefix(settings.index_name),
                     "key_separator": ":",
                 },
                 "fields": [
@@ -118,7 +173,10 @@ class RedisVectorRepository:
                     {"name": "post_id", "type": "tag"},
                     {"name": "title", "type": "text"},
                     {"name": "section", "type": "tag"},
+                    {"name": "anchor", "type": "tag"},
                     {"name": "url", "type": "tag"},
+                    {"name": "published", "type": "tag"},
+                    {"name": "published_at", "type": "numeric"},
                     {"name": "updated_at", "type": "tag"},
                     {"name": "vector", "type": "vector", "attrs": {
                         "dims": settings.embedding_dim,
@@ -178,6 +236,12 @@ class RedisVectorRepository:
                 metadata=chunk.to_metadata(),
                 embedding=chunk.vector,
             )
+            # RedisVectorStore writes, filters and deletes by ref_doc_id; without
+            # this the top-level doc_id is the string "None" and updates leave
+            # stale chunks behind.
+            node.relationships[self._NodeRelationship.SOURCE] = self._RelatedNodeInfo(
+                node_id=chunk.doc_id
+            )
             nodes.append(node)
         if nodes:
             self.vector_store.add(nodes)
@@ -195,6 +259,44 @@ class RedisVectorRepository:
 
     def get_doc_hashes(self) -> dict[str, str]:
         return dict(self.redis.hgetall(self._doc_hash_key))
+
+    def iter_chunk_refs(self) -> Iterator[ChunkRef]:
+        prefix = f"{self.schema.index.prefix}{self.schema.index.key_separator}"
+        cursor = 0
+        while True:
+            cursor, keys = self.redis.scan(
+                cursor=cursor,
+                match=f"{prefix}*",
+                count=500,
+            )
+            for key in keys:
+                key_text = _as_text(key)
+                values = self.redis.hmget(
+                    key,
+                    [
+                        "id",
+                        "doc_id",
+                        "post_id",
+                        "content_hash",
+                        "section",
+                        "anchor",
+                        "published",
+                        "published_at",
+                    ],
+                )
+                node_id = _as_text(values[0]) or key_text[len(prefix):]
+                yield ChunkRef(
+                    node_id=node_id,
+                    doc_id=_as_text(values[1]),
+                    post_id=_as_text(values[2]),
+                    content_hash=_as_text(values[3]),
+                    section=_as_text(values[4]),
+                    anchor=_as_text(values[5]) or None,
+                    published=_as_text(values[6]),
+                    published_at=_as_int(values[7]),
+                )
+            if cursor == 0:
+                break
 
     def retrieve(self, query: str, top_k: int) -> list[RetrievedChunk]:
         retriever = self.index.as_retriever(similarity_top_k=max(1, top_k))

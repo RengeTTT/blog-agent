@@ -63,3 +63,39 @@ def test_ingestion_full_rebuilds():
     stats = service.run(full=True)
     assert stats.indexed == 1
     assert "1" in vectors.list_doc_ids()
+
+def test_ingestion_stores_anchor_section_and_published_fields():
+    from datetime import datetime, timezone
+
+    embeddings = FakeEmbeddingProvider(64)
+    vectors = InMemoryVectorRepository(embeddings)
+    content = "# 标题\n\n## 第一节\n\n正文\n\n## 第一节\n\n第二段"
+    service = IngestionService(FakeBlog([make_post("1", "文章", content)]), vectors, embeddings)
+
+    service.run()
+
+    refs = list(vectors.iter_chunk_refs())
+    assert [ref.section for ref in refs] == ["第一节", "第一节"]
+    assert [ref.anchor for ref in refs] == ["第一节", "第一节-2"]
+    assert all(ref.published == "true" for ref in refs)
+    expected = int(datetime(2026, 9, 1, 10, tzinfo=timezone.utc).timestamp())
+    assert all(ref.published_at == expected for ref in refs)
+
+
+def test_ingestion_indexes_heading_only_post():
+    embeddings = FakeEmbeddingProvider(64)
+    vectors = InMemoryVectorRepository(embeddings)
+    service = IngestionService(
+        FakeBlog([make_post("2", "短文", "# hello,world")]),
+        vectors,
+        embeddings,
+    )
+
+    service.run()
+
+    assert "2" in vectors.list_doc_ids()
+    chunks = vectors.retrieve("hello", 5)
+    assert chunks
+    assert chunks[0].section == "hello,world"
+    assert chunks[0].anchor == "helloworld"
+    assert chunks[0].text == "hello,world"

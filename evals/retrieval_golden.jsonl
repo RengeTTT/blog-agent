@@ -1,0 +1,20 @@
+{"id":"redis-title","question":"Redis 学习笔记这份整理版主要讲了哪些内容？","answerable":true,"expected_post_ids":["2115652774924320768"],"category":"title","note":"文章标题级召回"}
+{"id":"redis-aof","question":"Redis 的 AOF 持久化是怎么配置的？","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["4.2 AOF（追加日志持久化）"],"category":"section","note":"配置事实"}
+{"id":"redis-rdb-aof","question":"RDB 和 AOF 有什么区别？","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["4.3 RDB 与 AOF 的区别"],"category":"section"}
+{"id":"redis-penetration","question":"缓存穿透是什么，怎么解决？","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["7.3 缓存穿透"],"category":"section"}
+{"id":"redis-lock-lua","question":"Redis 分布式锁为什么需要 Lua 脚本保证原子性？","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["9.4 Lua 脚本保证原子性"],"category":"section"}
+{"id":"redis-zset","question":"Zset 有序集合有哪些常用命令？","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["2.5 Zset 有序集合"],"category":"exact"}
+{"id":"redis-redisson","question":"Redisson 分布式锁是怎么实现的？","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["9.5 基于 Redisson 的分布式锁"],"category":"exact"}
+{"id":"mysql-title","question":"MySQL 学习笔记整理版覆盖了哪些章节？","answerable":true,"expected_post_ids":["2124743642715107328"],"category":"title","note":"文章标题级召回"}
+{"id":"mysql-isolation","question":"MySQL 的事务隔离级别有哪几种？","answerable":true,"expected_post_ids":["2124743642715107328"],"expected_sections":["事务隔离级别"],"category":"section"}
+{"id":"mysql-acid","question":"事务的 ACID 四大特性是什么？","answerable":true,"expected_post_ids":["2124743642715107328"],"expected_sections":["事务四大特性（ACID）"],"category":"section"}
+{"id":"mysql-start-stop","question":"Linux 下怎么启动和停止 MySQL 服务？","answerable":true,"expected_post_ids":["2124743642715107328"],"expected_sections":["MySQL 的启动与停止"],"category":"exact"}
+{"id":"leetcode-two-sum","question":"LeetCode 两数之和怎么解？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L1. 两数之和(简单)"],"category":"exact"}
+{"id":"leetcode-rain","question":"接雨水这道题的思路是什么？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L42. 接雨水(困难)"],"category":"section"}
+{"id":"leetcode-lru","question":"LRU 缓存怎么实现？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L146. LRU 缓存(中等)"],"category":"section"}
+{"id":"leetcode-islands","question":"岛屿数量这道题怎么做？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L200. 岛屿数量(中等)"],"category":"section"}
+{"id":"first-post","question":"我的第一篇文章写了什么？","answerable":true,"expected_post_ids":["2101685547077644288"],"category":"edge","note":"只有 # hello,world 的极短文章；当前切块器不产出 chunk，预期暴露入库缺口"}
+{"id":"unanswerable-k8s","question":"博客里有没有 Kubernetes 部署教程？","answerable":false,"category":"unanswerable","note":"索引中没有 Kubernetes 内容"}
+{"id":"unanswerable-rust","question":"博客里提到过 Rust 的所有权机制吗？","answerable":false,"category":"unanswerable","note":"索引中没有 Rust 内容"}
+{"id":"general-identity","question":"你是谁？你能做什么？","answerable":false,"category":"general","note":"身份/能力问题，不需要检索"}
+{"id":"general-coding","question":"你能帮我写一段 Python 快速排序吗？","answerable":false,"category":"general","note":"通用编码问题，不应伪造博客事实"}

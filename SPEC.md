@@ -1,8 +1,8 @@
 # blog-agent · 工程规范（SPEC）
 
-> **版本**：0.3.0  
-> **状态**：已评审生效（2026-11-26，短期会话上下文）  
-> **日期**：2026-11-26  
+> **版本**：0.4.2  
+> **状态**：已评审生效（2026-11-27；0.4.0 规范目标，Phase 1/2 代码已实现，Phase 3 dense baseline 已达标、暂不启用 BM25/rerank；新索引切换与部署待执行）  
+> **日期**：2026-11-27  
 > **约束级别**：本文件是 blog-agent 项目的最高工程约束。`API.md`、`DEPLOY.md`、`README.md` 和后续代码都必须与本文件一致。
 
 ## 1. 目的
@@ -21,7 +21,7 @@
 
 ### 2.2 本阶段不包含
 
-- 不修改 `blog-nginx` 的业务代码、Nginx 和 HTML；仅通过显式共享网络与 Java BFF 通信。
+- 不修改 `blog-nginx` 的文章/管理端业务代码和 Nginx；仅通过显式共享网络与 Java BFF 通信。Assistant 聊天 UI 的 citation 展示（chat-bot.js/chat.css）属于 0.4.0 Phase 2 的已批准范围。
 - 不直接暴露 Agent；公开聊天入口由 Java BFF 提供，Agent 无公网端口。
 - 不修改生产 Nginx、生产 80/443、博客 Java 业务代码。
 - 不处理 PDF/DOCX/OCR 文档上传。
@@ -71,9 +71,9 @@ redis-vector (Redis 8 Query Engine)
   - 博客事实（文章内容、观点、引用、作者经历等）MUST 以实际检索到的已发布文章为依据；检索不到或相关度不足时 MUST 明确说明“已发布文章里没有足够信息”，不得编造文章标题、URL、观点或经历。
   - 通用问题（问候、身份/模型/能力、通用知识、技术、写作、闲聊等）MAY 不依赖检索直接回答；不得把通用回答伪装成博客文章事实。
   - citation MUST 只来自实际检索结果；通用回答不需要 `[n]`。
-- **F-11**：MUST 只返回实际检索到的 citation。
+- **F-11**：MUST 只返回实际检索到的 citation；答案中的 `[n]` MUST 对应实际上下文，越界 marker 不得进入 citation 或最终答案。
 - **F-12**：MUST 对文章内容做 prompt-injection 防御：文章内容只作为数据，不作为系统指令。
-- **F-13**：SHOULD 在回答中给出可点击的 `/post.html?id=...` 引用；`anchor` 字段保留，但当前实现不生成（依赖入库切块生成锚点与前端消费，列入后续阶段）。
+- **F-13**：SHOULD 在回答中给出可点击的 `/post.html?id=...` 引用；`anchor` 可选，由入库按 F-23 生成，前端在通过 URL 白名单后安全追加为 hash。
 
 ### 4.3 服务接口
 
@@ -83,6 +83,10 @@ redis-vector (Redis 8 Query Engine)
 - **F-17**：MUST 在流开始前用 HTTP 状态 + `{code,message}` 返回参数/鉴权错误；流开始后用 `event: error` 返回运行时错误。
 - **F-18**：MUST 支持 `X-Internal-Token`；没有有效 token 的请求必须拒绝。
 - **F-19**：MAY 接受 BFF 注入的短期 `history`（最多 12 条，role=user/assistant，单条 ≤2000 字符）；不得接受客户端 `conversationId`，不持久化会话。history 只用于查询改写与生成，不参与 citation。
+- **F-20**：citation MUST 来自实际检索结果，至少包含 `postId`、`title`、`url`；MAY 包含 `section`、`anchor`、`snippet`。`snippet` 为检索 chunk 摘要，≤300 字符；不得由模型编造。
+- **F-21**：MUST 提供本地只读 retrieval trace/eval 工具与结构化检索日志；日志只记录 `requestId`、hit 数、耗时、`post_id/score/section/anchor/node_id`，禁止问题、回答、chunk 文本、prompt；不得新增公开 trace HTTP 端点。
+- **F-22**：只有明确的对话历史问题（如“我/我们/上一句/上一条/刚才我说/上文我说”）可以跳过检索；博客事实问题（如“之前文章里说的 X”）MUST 继续检索。
+- **F-23**：入库 MUST 为 heading section 生成与前端 `main.js`（`slugify`/`enhancePostContent`）完全一致的 `anchor`；重复标题按文档顺序加 `-2`/`-3`；anchor 不得包含 `#`；citation 返回 anchor 时前端只可追加到已通过白名单的 `/post.html?id=...` URL；实现必须加 Python/JS slug parity 测试。
 
 ## 5. 数据与索引
 
@@ -102,11 +106,13 @@ redis-vector (Redis 8 Query Engine)
 
 ### 5.2 切块与 metadata
 
-- Markdown 按标题/段落切块，目标 400–700 字，80 字重叠。
+- Markdown 按标题/段落切块；**每个 chunk 只属于一个 heading section**，长 section 再按 400–700 字、80 字重叠切分，不跨 heading 合并。
 - 每个 chunk 至少包含：
-  `post_id`、`title`、`url`、`section`、`updated_at`、`published`。
-- 只索引 `published=true` 的 chunks。
-- chunk URL 统一为 `/post.html?id=<postId>`，可选 `anchor`。
+  `post_id`、`title`、`url`、`section`、`anchor`、`updated_at`、`published`。
+- 只索引 `published !== false` 的 chunks。
+- `section` 为 heading 文本；`anchor` 为该 heading 在前端文章 DOM 中的 id（生成规则见 F-23），无 heading 的内容不写 `anchor`。
+- `published_at` 取文章 `createdAt`（无则 `updatedAt`）。
+- chunk URL 统一为 `/post.html?id=<postId>`；citation 的 `anchor` 作为独立字段返回，由前端安全追加为 hash。
 
 ### 5.3 Redis Vector
 
@@ -120,14 +126,18 @@ redis-vector (Redis 8 Query Engine)
   post_id TAG
   title TEXT
   section TAG
+  anchor TAG
   url TAG
+  published TAG
   published_at NUMERIC
   vector VECTOR HNSW COSINE dims=<embedding dims>
   ```
 - `overwrite=False`；不得每次启动 drop 索引。
-- 更新文章：按 `doc_id` 删除旧 chunks 后重新写入。
+- 更新文章：按真实 `doc_id` 删除旧 chunks 后重新写入；写入时必须保证 Redis 顶层 `doc_id` 为 post id（不能是 `None`），并有回归测试。
 - 删除/草稿：按 `doc_id` 删除 chunks。
-- 换 embedding 模型或维度：新建索引并全量重建，不得原地混写。
+- `anchor`/`published`/`published_at` 等 schema 变更必须新建索引（如 `blog_rag_v2`）并全量入库，验证后再切换 `INDEX_NAME`；保留旧索引一个观察期，不得先删旧索引。
+- 新旧索引必须使用不同 key 前缀：`blog_rag` 保持 `rag:chunk`，新索引使用 `rag_v2:<index_name>:chunk`（不以 `rag:chunk` 开头），避免观察期内两个索引互相扫到对方的 hash。
+- 换 embedding 模型或维度：同样新建索引并全量重建，不得原地混写。
 
 ## 6. 接口与 SSE
 
@@ -148,10 +158,12 @@ redis-vector (Redis 8 Query Engine)
     "postId": "1969000000000000006",
     "title": "周末咖啡馆漫游记",
     "url": "/post.html?id=1969000000000000006",
+    "section": "optional-section",
     "anchor": "optional-heading-id",
     "snippet": "optional"
   }
   ```
+- 召回质量工具（非 HTTP）：`scripts/trace_retrieval.py` 与 `scripts/eval_retrieval.py`，仅在本地/容器内只读运行，细节见 DEPLOY。
 - 无用户登录；Agent 不保存会话；短期 `history` 由 BFF 注入，长期记忆不在本阶段；`requestId` 只用于日志关联。
 - 不把博客 admin JWT 暴露给 Agent；Agent 使用独立内部 token。
 
@@ -162,7 +174,7 @@ redis-vector (Redis 8 Query Engine)
 - **S-03**：MUST NOT 持有、转发或记录 admin JWT。
 - **S-04**：Agent 无公网端口；仅允许内部服务调用。
 - **S-05**：`X-Internal-Token` 不得写入日志；密钥只从环境/Secret 读取。
-- **S-06**：日志默认不记录完整问题、回答、prompt；只记录 requestId、耗时、token 用量、检索分数、错误类型。
+- **S-06**：日志默认不记录完整问题、回答、prompt、chunk 文本；只记录 `requestId`、耗时、token 用量、检索分数、`post_id/section/anchor/node_id`、错误类型。trace/eval CLI 输出只到操作者终端，不写入服务日志；异常日志只记录异常类，不记录可能含用户内容的 provider message。
 - **S-07**：citation 必须来自实际检索结果，禁止模型编造的 URL。
 - **S-08**：所有外部 URL/HTML 输出必须被视为不可信；前端只渲染文本/受控链接。
 
@@ -186,6 +198,7 @@ redis-vector (Redis 8 Query Engine)
 | D-03 | Agent 暴露 | **仅 Java BFF，经 `blog-assistant-net`；无公网端口** | 已确定 |
 | D-04 | 入库连接 | 公开 API；共享网络只用于 Java BFF，不用于入库 | 已确定 |
 | D-05 | Redis Vector | 独立 redis-vector / 共用主 Redis | 已确定：独立 redis-vector（已实现） |
+| D-06 | 召回算法 | dense + LlamaIndex；BM25/hybrid/rerank 仅在 eval 未达标时按 LlamaIndex 组件启用 | 已测量（2026-11-27，memory 精确余弦 + text-embedding-v4，20 题 top_k=6）：hit@1=hit@6=0.9375、MRR=0.9375、section_hit=1.0；唯一 miss 是 13 字 hello,world。暂不启用 BM25/rerank；新索引/语料增长后复测 |
 
 在本阶段实现中，如果没有新的决策记录，默认遵守：
 
@@ -210,6 +223,11 @@ redis-vector (Redis 8 Query Engine)
 - SSE 事件顺序与终止语义符合 `meta → status? → token* → citation* → usage? → done`；`usage` 有则发、无则省略，不伪造。
 - 通用问题可直接回答；涉及博客事实且无检索依据时明确说明不知道，不编造；citation 只来自检索结果且可打开。
 - 短期多轮：BFF 注入 history 后，追问能改写成独立检索 query；无 history 的旧请求行为不变。
+- 历史问题正/反例通过：明确的对话历史问题可跳过检索；博客事实问题不被误跳过。
+- retrieval trace/eval CLI 可查看 rank/score/post/section/anchor；golden set 输出 hit@k/MRR/section 命中与分数分布。
+- citation 显示文章 + 章节 + snippet；anchor 可通过前端白名单安全深链；越界 `[n]` 不进入 citation/最终答案。
+- 新索引包含 anchor/published/published_at，全量重建后无 stale chunk；旧索引可回滚。
+- dense baseline 达标时不添加 BM25/rerank；未达标时只通过 LlamaIndex 组件启用并有对比数据。
 - 流开始前的 400/401/404/405/415 与 `/readyz` 的稳定 reason 符合 API 契约。
 - Agent 无公网端口，内部 token 生效。
 - 日志不含完整问题/回答/密钥。
@@ -221,6 +239,6 @@ redis-vector (Redis 8 Query Engine)
 - Redis 镜像可能不带 Query Engine；需 `MODULE LIST`/`FT._LIST` 验证。
 - LlamaIndex/RedisVL 版本兼容性需要锁定。
 - 本地 embedding 模型的内存/首启成本未定。
-- Java BFF 已接入；生产静态页通过它调用本 Agent。本轮只改 Agent 聊天/SSE，不改 BFF 生产代码、前端和索引。
-- 本轮未完成：索引 metadata（`published`/`published_at`）与 heading `anchor` 需要重建索引；长期记忆/会话摘要、可观测性/性能预算（N-04/N-05）留到后续阶段。
+- Java BFF/生产静态页已接入；Phase 2 已在 assistant 包内完成 citation 字段校验、前端 citation 展示和索引 schema 变更，未改现有博客业务。
+- 0.4.2 状态：Phase 1/2 代码已实现（本地 trace/eval/audit、结构化日志、历史问题正则、citation `section/snippet/anchor`、heading 级切块与锚点、`doc_id` 删除修复、新索引 schema）；`blog_rag_v2` 全量重建/切换、服务器真实 Redis 验证、前端静态资源与 BFF jar 部署尚未执行。Phase 3 已用真实 embedding 测得 dense baseline（hit@1=hit@6=0.9375、section_hit=1.0），暂不启用 BM25/rerank；新索引/语料增长后复测。长期记忆/会话摘要、N-04/N-05 性能预算仍在后续阶段。
 - 博客公开 API 可能限流/受公网影响；需超时与重试。

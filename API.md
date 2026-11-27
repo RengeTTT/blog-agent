@@ -1,7 +1,7 @@
 # blog-agent · API 规范
 
-> **版本**：0.3.0  
-> **状态**：已评审生效（2026-11-26，短期会话上下文）  
+> **版本**：0.4.2  
+> **状态**：已评审生效（2026-11-27；0.4.0 规范目标，Phase 1/2 代码已实现，Phase 3 dense baseline 已达标、暂不启用 BM25/rerank；新索引与部署待执行）  
 > **服务名**：blog-agent  
 > **约束级别**：Normative。代码实现必须与本文件及 `SPEC.md` 一致。  
 > **部署边界**：内部服务，无公网端口；经 Java BFF 调用。
@@ -153,7 +153,7 @@ data: {"text":"这个博客"}
 
 ```text
 event: citation
-data: {"postId":"1969000000000000006","title":"周末咖啡馆漫游记","url":"/post.html?id=1969000000000000006","anchor":"optional-heading-id","snippet":"optional"}
+data: {"postId":"1969000000000000006","title":"周末咖啡馆漫游记","url":"/post.html?id=1969000000000000006","section":"optional-section","anchor":"optional-heading-id","snippet":"optional"}
 ```
 
 字段：
@@ -163,13 +163,16 @@ data: {"postId":"1969000000000000006","title":"周末咖啡馆漫游记","url":"
 | `postId` | string | 是 | 博客文章 ID |
 | `title` | string | 是 | 文章标题 |
 | `url` | string | 是 | 同源路径 `/post.html?id=...` 或 `https://www.rengettt.xyz/...` |
-| `anchor` | string | 否 | 标题锚点，不含 `#` |
-| `snippet` | string | 否 | 引用片段摘要，≤300 字符 |
+| `section` | string | 否 | 被引用的 heading 章节文本 |
+| `anchor` | string | 否 | heading 锚点，不含 `#`；由入库按 SPEC F-23 生成，必须与前端文章 heading id 一致 |
+| `snippet` | string | 否 | 检索 chunk 摘要，≤300 字符 |
 
 - 只允许实际检索到的文章；不得由模型编造。
 - 同一文章可只发一次；不要重复发送相同 citation。
 - 外部域名 URL 会被前端拒绝，Agent 不应发送。
-- 当前实现可不发送 `anchor`；heading 锚点需要入库切块生成并由前端消费，列入后续阶段。
+- 答案中的 `[n]` MUST 对应实际上下文；越界 marker 不得进入 citation 或最终答案。
+- 前端只能在 `url` 已通过 origin/path/id 白名单后，把合法 `anchor` 追加为 URL hash；anchor 不得改变 origin/path。
+- 0.4.2 起实现会发 `section`/`anchor`（有 heading 时）和 ≤300 字符的 `snippet`；无 heading 的 chunk 省略 `section`/`anchor`。
 
 #### usage
 
@@ -216,6 +219,17 @@ data: {"message":"检索服务暂时不可用"}
 | 503 | Agent 未就绪/依赖不可用 | `{ "code": 503, "message": "service unavailable" }` |
 
 流开始后不能再改 HTTP 状态；运行时错误用 `event: error`。
+
+### 3.5 召回质量工具（非 HTTP API）
+
+- `scripts/trace_retrieval.py`：输入问题，只读检索，打印 rank、score、`post_id/title/section/anchor/node_id`、截断 snippet、最终 citation URL 与耗时。
+- `scripts/eval_retrieval.py`：读取 `evals/retrieval_golden.jsonl`，输出 hit@1/hit@k/recall@k/MRR、section 命中、可答/不可答分数分布与 top1-top2 分差；`--backend memory` 用于 CI，`--backend redis` 只读真实索引。
+- `scripts/audit_index.py`：只读检查 orphan/dangling/stale chunk、doc hash 缺失、重复 node id 和 Redis `doc_id` 回归；`--backend redis` 不写入索引。
+- trace/eval/audit 均支持 `--index-name blog_rag_v2`，用于在切换 `INDEX_NAME` 前只读验证新索引。
+- `--generate`（citation precision/recall）依赖生成阶段的 LLM 评分，计划在 Phase 4 质量评估中启用，当前未实现。
+- 这些工具都不是 HTTP 端点，不经 Java BFF，不写入博客 Redis，不记录问题/答案/chunk 文本到服务日志；输出只到操作者终端。
+- 运行方式见 `DEPLOY.md`；要求至少覆盖 Agent 内部测试和服务器真实 Redis 各一次。
+
 
 ## 4. 健康检查
 
@@ -295,7 +309,8 @@ data: {}
   - Agent 持久化会话/跨会话长期记忆（短期 history 由 BFF 注入）；
   - 流式以外的同步问答接口；
   - 文档上传；
-  - 公网直连。
+  - 公网直连；
+  - 公开的 retrieval trace/eval HTTP 端点（trace/eval 只允许本地 CLI，见 §3.5）。
 - 公开聊天必须经过 Java BFF（已接入）；Agent 不作为浏览器直连目标。
 - API 版本升级规则：
   - 兼容新增：保持 `/v1`；

@@ -9,6 +9,7 @@ class Citation(BaseModel):
     postId: str
     title: str
     url: str
+    section: str | None = None
     anchor: str | None = None
     snippet: str | None = None
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from app.clients.embeddings import EmbeddingProvider
 from app.rag.chunking import chunk_markdown
@@ -28,6 +29,23 @@ def _content_hash(post: dict) -> str:
         ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _published_at(post: dict) -> int | None:
+    for key in ("createdAt", "updatedAt"):
+        raw = str(post.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            # Blog timestamps have no offset; treat them as UTC for a stable
+            # numeric ordering value. Only relative order matters here.
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
+    return None
 
 
 class IngestionService:
@@ -79,6 +97,7 @@ class IngestionService:
             vectors = self.embeddings.embed(texts)
             title = str(post.get("title") or "未命名文章")
             url = f"/post.html?id={post_id}"
+            published_at = _published_at(post)
             records = [
                 ChunkRecord(
                     node_id=f"{post_id}:{chunk.index}",
@@ -91,6 +110,9 @@ class IngestionService:
                     updated_at=str(post.get("updatedAt") or post.get("createdAt") or ""),
                     content_hash=digest,
                     vector=vector,
+                    anchor=chunk.anchor,
+                    published=True,
+                    published_at=published_at,
                 )
                 for chunk, vector in zip(chunks, vectors)
             ]

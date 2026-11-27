@@ -1,7 +1,7 @@
 # blog-agent · 部署与运维规范
 
-> **版本**：0.3.0  
-> **状态**：已评审生效（2026-11-26，短期会话上下文）  
+> **版本**：0.4.2  
+> **状态**：已评审生效（2026-11-27；0.4.0 规范目标，Phase 1/2 代码已实现，Phase 3 dense baseline 已达标、暂不启用 BM25/rerank；新索引切换与部署待执行）  
 > **约束级别**：Normative。部署实现必须与本文件及 `SPEC.md` 一致。
 
 ## 1. 部署边界
@@ -196,14 +196,37 @@ docker compose exec agent python -m app.rag.ingest --incremental
 - 逐条检查 `published !== false`。
 - 不调用 views/likes。
 - 内容 hash/updatedAt 未变化则跳过。
-- 删除/草稿按 `doc_id` 清理。
-- 全量重建使用新索引名，验证后再切换；不要先删旧索引。
+- 删除/草稿按真实 `doc_id` 清理；写入时 Redis 顶层 `doc_id` 必须是 post id（不能是 `None`），并有回归测试。
+- chunk 不跨 heading 合并；长 section 再切，保证 `section`/`anchor` 精确。
+- 新 schema（`anchor`/`published`/`published_at`）必须新建索引（如 `blog_rag_v2`）并全量入库，验证后再切换；不要先删旧索引。
+
+## 7.1 检索质量工具（非 HTTP）
+
+```bash
+# 单条 trace：只读真实索引，输出 rank/score/post/section/anchor
+docker compose exec agent python scripts/trace_retrieval.py "Redis 怎么持久化？"
+
+# golden set 评估：hit@1/hit@k/recall@k/MRR/section 命中/分数分布
+docker compose exec agent python scripts/eval_retrieval.py --backend redis
+
+# 索引体检：orphan/dangling/stale chunk、doc hash、broken doc_id
+docker compose exec agent python scripts/audit_index.py --backend redis
+```
+
+- `evals/retrieval_golden.jsonl` 由项目负责人补充/审核；至少覆盖当前已发布文章的标题、章节事实、数字/配置事实，以及不可答和通用问题。
+- `--backend memory` 用于 CI/fake；`--backend redis` 只读真实索引，不写入、不调用 views/likes。
+- Phase 1 索引体检会把 Redis 顶层 `doc_id=None` 和 stale chunk 报为 WARN；这是 Phase 2 新索引/删除修复的输入，不是脚本错误。
+- 切换前可加 `--index-name blog_rag_v2` 只读验证新索引，不改变 `INDEX_NAME`。
+- 可选 `--generate` 用真实 LLM 统计 citation precision/recall 与 marker 有效率；计划 Phase 4 启用，当前未实现。
+- 这些脚本不是 HTTP 端点，不经 Java BFF，不新增公网入口。
 
 ## 8. 日志、指标与资源
 
 - 结构化日志输出到 stdout/stderr，Docker 日志轮转。
-- 默认不记录完整问题、回答、prompt、token/key。
-- 建议记录：requestId、耗时、首 token、检索 top-k 分数、token 用量、错误类型。
+- 默认不记录完整问题、回答、prompt、chunk 文本、token/key。
+- 允许记录：requestId、耗时、首 token、检索 top-k 分数、`post_id/section/anchor/node_id`、token 用量、错误类型。
+- 异常日志只记录异常类；不要记录可能含用户内容的 provider message。
+- trace/eval CLI 只输出到操作者终端，不写入服务日志。
 - 设置容器内存限制和日志轮转；本地 embedding 模型需要额外内存预算。
 - 监控：ready 状态、429/5xx、LLM 错误率、Redis 内存、索引文档数。
 
@@ -212,12 +235,42 @@ docker compose exec agent python -m app.rag.ingest --incremental
 - `redis-vector` 是派生数据；优先保证可从博客文章重建。
 - 如需快照，单独备份 `redis-vector-data`；不与博客主 Redis 备份混用。
 - 记录索引名、embedding 模型/维度、构建时间。
-- 重建流程：
-  1. 新索引 `blog_rag_vN`；
-  2. 全量入库；
-  3. 验证文章数/草稿过滤/引用；
-  4. 切换 `INDEX_NAME`；
+- 重建流程（0.4.2 代码已支持新 schema）：
+  1. 新索引 `blog_rag_v2`（含 `anchor TAG`、`published TAG`、`published_at NUMERIC`）；
+  2. 全量入库（chunk 按 heading section 边界，写入 `ref_doc_id`）；
+  3. 验证文章数/草稿过滤/`anchor` 与前端 heading id 一致/引用深链；
+  4. 切换 `INDEX_NAME=blog_rag_v2`；
   5. 保留旧索引一个观察周期后再删除。
+- 旧索引中的 `doc_id` 仍是字符串 `None`；不要在原索引上继续增量更新，必须新建索引并全量入库。`audit_index.py` 会把旧索引的 broken `doc_id` 与 stale chunk 报为 WARN。
+- 旧索引回滚：切回旧 `INDEX_NAME`，不要改 Redis 实例。
+
+### 9.1 0.4.2 上线顺序（不删除旧索引）
+
+```bash
+cd /root/blog-project/blog-agent
+# 1) 先用新代码替换 Agent 容器，但仍指向旧索引，线上检索不中断
+docker compose up -d --build agent
+
+# 2) 构建新索引；run 的一次性容器只写 blog_rag_v2
+docker compose run --rm -e INDEX_NAME=blog_rag_v2 agent \
+  python -m app.rag.ingest --full
+
+# 3) 切换 INDEX_NAME 前只读验证新索引
+docker compose exec -e INDEX_NAME=blog_rag_v2 agent \
+  python scripts/audit_index.py --backend redis
+docker compose exec -e INDEX_NAME=blog_rag_v2 agent \
+  python scripts/eval_retrieval.py --backend redis --summary
+docker compose exec -e INDEX_NAME=blog_rag_v2 agent \
+  python scripts/trace_retrieval.py "Redis 怎么持久化？"
+
+# 4) 编辑 .env: INDEX_NAME=blog_rag_v2，然后重建 Agent 容器
+docker compose up -d --force-recreate agent
+```
+
+- 步骤 2 的 chunk 数会明显高于旧索引（heading 级切块不再跨节合并），embedding 时间和费用随之增加，属预期。
+- 新索引自动使用独立 key 前缀 `rag_v2:blog_rag_v2:chunk`；`blog_rag` 保持原 `rag:chunk`，观察期内两个索引不会互相扫到对方的 chunk。
+- 验证重点：`audit_index.py` 的 `broken_doc_id_chunks=0`、`stale_chunks=0`；`eval_retrieval.py` 的 section_hit 和 hit@k；`trace` 输出 anchor 非空。
+- 确认无误后再切换 `.env`；旧索引至少保留一个观察周期，回滚只改回 `INDEX_NAME`。
 
 ## 10. 回滚
 
@@ -257,6 +310,10 @@ docker compose exec agent python -m app.rag.ingest --incremental
 - [ ] SSE 顺序/终止语义通过：`meta → status? → token* → citation* → usage? → done`；`error` 终止。
 - [ ] usage 有则发、无则省略；415/405 与 `/readyz` 的稳定 reason 符合 API。
 - [ ] 通用问题可直接回答；博客事实无检索依据时不编造；citation 可打开且只来自检索结果。
-- [ ] 日志无密钥/完整问题/回答。
-- [ ] 可回滚镜像和索引。
+- [ ] retrieval trace/eval 可运行：rank/score/post/section/anchor 可见，golden set 输出 hit@k/MRR/section 命中。
+- [ ] citation 显示文章 + 章节 + snippet；anchor 可深链且与前端 heading id 一致；越界 `[n]` 不进入 citation。
+- [ ] 历史问题正/反例通过：对话历史问题可跳过检索，博客事实问题不被误跳过。
+- [ ] 新索引 `blog_rag_v2` 全量重建后无 stale chunk；旧索引可回滚。
+- [ ] dense baseline 达标时不添加 BM25/rerank；未达标才按 LlamaIndex 组件启用并有对比数据。
+- [ ] 日志无密钥/完整问题/回答/chunk 文本。
 - [ ] 未修改 `blog-nginx`。

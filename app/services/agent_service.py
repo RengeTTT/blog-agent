@@ -56,13 +56,11 @@ class AgentService:
                 yield sse(event.kind, event.data)
             yield sse("done", {})
         except Exception as exc:
-            # Do not log the user's question or answer; the class/message is
-            # enough to distinguish LLM, Redis retrieval and graph failures.
+            # Only the class is safe: provider exception messages can embed
+            # prompts or user content (SPEC S-06).
             logger.warning(
-                "agent stream failed requestId=%s error=%s: %s",
+                "agent stream failed requestId=%s error=%s",
                 request_id,
                 type(exc).__name__,
-                str(exc)[:500],
-                exc_info=True,
             )
             yield sse("error", {"message": "回答生成失败，请稍后重试。"})

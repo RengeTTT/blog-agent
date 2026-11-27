@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal, TypedDict
@@ -16,6 +18,114 @@ from app.schemas.documents import RetrievedChunk
 logger = logging.getLogger(__name__)
 
 _CITATION_RE = re.compile(r"\[(\d+)\]")
+
+# 只有明确指向对话历史的问题才跳过检索。时间词必须带“我/我们/你”的
+# 主体，或使用“上一句/上一条/上一轮”这类只可能指对话轮次的说法；
+# “之前文章里说的 X”属于博客事实，必须继续检索（SPEC F-22）。
+_HISTORY_QUESTION_RE = re.compile(
+    r"(?:"
+    r"(?:我|我们|你)(?:刚才|刚刚|之前|前面|上文|上面|上一句|上一条|上一个问题|上一轮|前一句)"
+    r"|(?:刚才|刚刚|之前|前面|上文)(?:我|我们|你)"
+    r"|(?:上一句|上一条|上一个问题|上一轮|前一句)"
+    r"|(?:刚才|刚刚)(?:说|问|讲|聊|提到|回答)"
+    r")"
+    r".{0,16}"
+    r"(?:说|问|讲|聊|提到|回答|是什么|是啥|什么|哪)"
+)
+
+# 命中历史句式但同句提到文章/博客时，实际问的是文章内容，不能跳过检索。
+_ARTICLE_CONTEXT_RE = re.compile(r"文章|博客|帖子|正文|文中|原文|网页")
+
+
+def is_history_question(question: str) -> bool:
+    match = _HISTORY_QUESTION_RE.search(str(question or ""))
+    if not match:
+        return False
+    return not _ARTICLE_CONTEXT_RE.search(match.group(0))
+
+
+def _snippet(text: str, limit: int = 300) -> str | None:
+    compact = " ".join(str(text or "").split())
+    return compact[:limit] or None
+
+
+def _clean_markers(answer: str, max_index: int) -> str:
+    """Drop citation markers that do not map to a retrieved context."""
+
+    def replace(match: re.Match) -> str:
+        index = int(match.group(1))
+        return match.group(0) if 1 <= index <= max_index else ""
+
+    return _CITATION_RE.sub(replace, answer)
+
+
+class _CitationMarkerFilter:
+    """Stream-safe filter that never emits an out-of-range [n] marker.
+
+    Markers can be split across token deltas, so a trailing ``[`` or
+    ``[123`` is held until the next delta or the final flush.
+    """
+
+    def __init__(self, max_index: int) -> None:
+        self.max_index = max_index
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        self._pending += str(text or "")
+        return self._drain(final=False)
+
+    def flush(self) -> str:
+        return self._drain(final=True)
+
+    def _drain(self, *, final: bool) -> str:
+        out: list[str] = []
+        buffer = self._pending
+        while buffer:
+            start = buffer.find("[")
+            if start < 0:
+                out.append(buffer)
+                buffer = ""
+                break
+            if start:
+                out.append(buffer[:start])
+                buffer = buffer[start:]
+
+            end = buffer.find("]")
+            if end < 0:
+                body = buffer[1:]
+                if final or (body and not body.isdigit()):
+                    out.append(buffer)
+                    buffer = ""
+                else:
+                    break
+                continue
+
+            body = buffer[1:end]
+            valid = (
+                body.isdigit()
+                and len(body) <= 4
+                and 1 <= int(body) <= self.max_index
+            )
+            if valid:
+                out.append(buffer[: end + 1])
+            buffer = buffer[end + 1:]
+        self._pending = buffer
+        return "".join(out)
+
+
+@dataclass(frozen=True)
+class RetrievalTrace:
+    """Result of the rewrite/retrieve stages, safe for local CLI output.
+
+    Never includes the question or chunk text; AgentService emits the
+    structured log fields (SPEC F-21).
+    """
+
+    search_query: str
+    contexts: list[RetrievedChunk]
+    elapsed_ms: int
+    top_k: int
+    skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,6 +144,7 @@ class RAGState(TypedDict, total=False):
     question: str
     search_query: str
     history: list[HistoryTurn]
+    skip_retrieval: bool
     contexts: list[RetrievedChunk]
     answer: str
     citations: list[Citation]
@@ -72,6 +183,8 @@ class RAGGraph:
     def _rewrite(self, state: RAGState) -> dict:
         question = str(state.get("question", "")).strip()
         history = state.get("history") or []
+        if is_history_question(question):
+            return {"search_query": question, "skip_retrieval": True}
         if not history or not self.rewrite_enabled:
             return {"search_query": question}
         try:
@@ -82,6 +195,8 @@ class RAGGraph:
         return {"search_query": str(query or "").strip() or question}
 
     def _retrieve(self, state: RAGState) -> dict:
+        if state.get("skip_retrieval"):
+            return {"contexts": []}
         question = state.get("search_query") or state.get("question") or ""
         return {"contexts": self.vectors.retrieve(question, self.top_k)}
 
@@ -111,25 +226,61 @@ class RAGGraph:
                     postId=context.post_id,
                     title=context.title,
                     url=context.url,
+                    section=context.section or None,
                     anchor=context.anchor,
-                    snippet=context.text.strip()[:200],
+                    snippet=_snippet(context.text),
                 )
             )
         return {"citations": cited}
 
     def _guardrail(self, state: RAGState) -> dict:
-        answer = str(state.get("answer") or "").strip()
         contexts = state.get("contexts") or []
+        answer = _clean_markers(str(state.get("answer") or "").strip(), len(contexts))
         if not answer:
             answer = "这个问题暂时无法回答，请换一种问法。"
         return {"answer": answer, "citations": state.get("citations") or []}
 
+    def retrieve_with_trace(
+        self,
+        question: str,
+        history: list[HistoryTurn] | None = None,
+    ) -> RetrievalTrace:
+        """Run rewrite/retrieve and return timing plus ranked contexts."""
+        started = time.perf_counter()
+        state: RAGState = {"question": question, "history": history or []}
+        state.update(self._rewrite(state))
+        skipped = bool(state.get("skip_retrieval"))
+        contexts = [] if skipped else self._retrieve(state).get("contexts") or []
+        return RetrievalTrace(
+            search_query=str(state.get("search_query") or question),
+            contexts=contexts,
+            elapsed_ms=int((time.perf_counter() - started) * 1000),
+            top_k=self.top_k,
+            skipped=skipped,
+        )
+
     def retrieve_contexts(self, question: str) -> list[RetrievedChunk]:
         """Run the rewrite/retrieve stages for the streaming path."""
-        state: RAGState = {"question": question}
-        state.update(self._rewrite(state))
-        state.update(self._retrieve(state))
-        return state.get("contexts") or []
+        return self.retrieve_with_trace(question).contexts
+
+    def _log_retrieval(self, request_id: str | None, trace: RetrievalTrace) -> None:
+        """Emit one structured line; never include question/citation/chunk text."""
+        payload = {
+            "requestId": request_id,
+            "hits": len(trace.contexts),
+            "elapsedMs": trace.elapsed_ms,
+            "results": [
+                {
+                    "post_id": chunk.post_id,
+                    "score": round(float(chunk.score), 6),
+                    "section": chunk.section,
+                    "anchor": chunk.anchor,
+                    "node_id": chunk.node_id,
+                }
+                for chunk in trace.contexts
+            ],
+        }
+        logger.info("retrieval %s", json.dumps(payload, ensure_ascii=False))
 
     def citations_for(self, answer: str, contexts: list[RetrievedChunk]) -> list[Citation]:
         state: RAGState = {"answer": answer, "contexts": contexts}
@@ -153,12 +304,13 @@ class RAGGraph:
         guardrail. The SSE layer only wraps these events with meta/done/error.
         """
         history = history or []
-        state: RAGState = {"question": question, "history": history}
         if history:
             # The rewrite/retrieval happens before the first content token.
             yield GraphEvent("status", {"stage": "thinking"})
-        state.update(self._rewrite(state))
-        contexts = self._retrieve(state).get("contexts") or []
+        trace = self.retrieve_with_trace(question, history)
+        self._log_retrieval(request_id, trace)
+        contexts = trace.contexts
+        marker_filter = _CitationMarkerFilter(len(contexts))
 
         answer_parts: list[str] = []
         thinking = False
@@ -179,8 +331,11 @@ class RAGGraph:
                     continue
                 if thinking:
                     thinking = False
-                answer_parts.append(delta.text)
-                yield GraphEvent("token", {"text": delta.text})
+                cleaned = marker_filter.feed(delta.text)
+                if not cleaned:
+                    continue
+                answer_parts.append(cleaned)
+                yield GraphEvent("token", {"text": cleaned})
         except Exception as exc:
             stream_failed = True
             logger.info(
@@ -188,6 +343,11 @@ class RAGGraph:
                 request_id,
                 type(exc).__name__,
             )
+
+        tail = marker_filter.flush()
+        if tail:
+            answer_parts.append(tail)
+            yield GraphEvent("token", {"text": tail})
 
         answer = "".join(answer_parts).strip()
         used_fallback = False
