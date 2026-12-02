@@ -1,12 +1,19 @@
+# ===== Python 虚拟环境/缓存 =====
 .venv/
-venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# ===== 本地 secrets =====
 .env
-.env.*
-!.env.example
-models/
-*.log
+
+# ===== 本地 Compose override（不提交环境专属挂载）=====
+docker-compose.override.yml
+
+# ===== 编辑器/系统/日志 =====
 .idea/
 .vscode/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
