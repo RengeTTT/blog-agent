@@ -1,8 +1,8 @@
 # 检索 golden set
 
-`retrieval_golden.jsonl` 每行一个 JSON 对象，用于 `scripts/eval_retrieval.py` 计算
-hit@1/hit@k/recall@k/MRR、section 命中与分数分布。不要写问题/答案进服务日志；
-该文件只作为本地评估输入。
+`retrieval_golden.jsonl` 每行一个 JSON 对象，用于 `scripts/eval_retrieval.py`
+计算 hit@1/hit@k/recall@k/MRR、section 命中、分数分布和路由标注统计。
+不要写问题/答案进服务日志；该文件只作为本地评估输入。
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
@@ -11,21 +11,42 @@ hit@1/hit@k/recall@k/MRR、section 命中与分数分布。不要写问题/答�
 | `answerable` | 否 | 默认 `true`；`false` 表示不可答/通用问题 |
 | `expected_post_ids` | 可答时必填 | 应被召回的文章 ID（字符串） |
 | `expected_sections` | 否 | 应命中的 heading 文本；必须与文章 heading 完全一致 |
-| `category` | 否 | `title`/`section`/`exact`/`edge`/`unanswerable`/`general` |
+| `category` | 否 | `title`/`section`/`exact`/`edge`/`unanswerable`/`general`/`greeting`/`boundary`/`out_of_scope` |
+| `expected_route` | 否 | `rag` / `direct` / `refuse`；缺省时按 `answerable` 和 `category` 推导 |
+| `expected_citation` | 否 | 是否应产生博客引用；`rag` 通常为 `true` |
+| `tier` | 否 | `T0` / `T1` 等分层标记 |
 | `note` | 否 | 给维护者的说明 |
 
 约定：
 
 - `answerable=false` 的条目不要再填 `expected_post_ids`；
 - `expected_sections` 只有在填了 `expected_post_ids` 时才有意义；
+- `expected_route` 缺省推导：`answerable=true` → `rag`；`answerable=false` 且 `category=general/greeting` → `direct`；其余 → `refuse`；
 - 不可答/通用问题的 `top1` 分数用于观察 dense 检索的“误召回”分布，不参与 hit/MRR；
 - heading 文本以 Agent 切块结果为准（`## 4.2 AOF（追加日志持久化）` 的 section 是
   `4.2 AOF（追加日志持久化）`，不含 `##`）。
 
-当前 20 条覆盖 2026-11-27 的 4 篇已发布文章。2026-11-27 的真实 embedding
-memory baseline（top_k=6）为 hit@1=hit@6=0.9375、MRR=0.9375、section_hit=1.0；
-唯一 miss 是 13 字的 `hello,world` 文章。新增文章后请补充条目并重跑：
+当前 32 条覆盖 2026-12-15 的 4 篇已发布文章，并新增 greeting、boundary、out_of_scope 样本。
+2026-11-27 的 20 条历史 baseline（top_k=6）为 hit@1=hit@6=0.9375、MRR=0.9375、section_hit=1.0；
+新增条目后请重新跑真实索引 baseline，不要沿用历史数字。
 
 ```bash
+# 在真实 Redis Vector 索引上只读评估（不写索引）
 docker compose exec agent python scripts/eval_retrieval.py --backend redis --summary
+
+# 生成 T0 baseline markdown（包含截断 chunk 片段；只保存到本地/操作者环境）
+# compose exec 不能追加 -v，这里用 run 把 evals 目录可写挂载到容器
+docker compose run --rm -v "$PWD/evals:/app/evals" agent \
+  python scripts/eval_retrieval.py --backend redis \
+  --report evals/baseline_report.md --include-snippets
+
+# 机器可读结果（默认不含 chunk 文本）
+docker compose exec agent python scripts/eval_retrieval.py --backend redis --json
 ```
+
+注意：
+
+- `--include-snippets` / `--report` 仅用于本地/运维终端，不能接入服务日志或公开接口；
+- 使用 `EMBEDDING_PROVIDER=fake` 时分数没有阈值意义；
+- 当前 `.env` 的 `INDEX_NAME` 与服务器实际索引可能因部署历史不同而不同，运行前先用 `FT._LIST` 或 `--index-name` 确认；
+- `baseline_report.md` 中的 `score` 是 LlamaIndex 返回的余弦相似度（越大越相关），不是 Redis 距离。

@@ -13,8 +13,20 @@
 {"id":"leetcode-rain","question":"接雨水这道题的思路是什么？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L42. 接雨水(困难)"],"category":"section"}
 {"id":"leetcode-lru","question":"LRU 缓存怎么实现？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L146. LRU 缓存(中等)"],"category":"section"}
 {"id":"leetcode-islands","question":"岛屿数量这道题怎么做？","answerable":true,"expected_post_ids":["2101686347367624704"],"expected_sections":["L200. 岛屿数量(中等)"],"category":"section"}
-{"id":"first-post","question":"我的第一篇文章写了什么？","answerable":true,"expected_post_ids":["2101685547077644288"],"category":"edge","note":"只有 # hello,world 的极短文章；当前切块器不产出 chunk，预期暴露入库缺口"}
-{"id":"unanswerable-k8s","question":"博客里有没有 Kubernetes 部署教程？","answerable":false,"category":"unanswerable","note":"索引中没有 Kubernetes 内容"}
-{"id":"unanswerable-rust","question":"博客里提到过 Rust 的所有权机制吗？","answerable":false,"category":"unanswerable","note":"索引中没有 Rust 内容"}
-{"id":"general-identity","question":"你是谁？你能做什么？","answerable":false,"category":"general","note":"身份/能力问题，不需要检索"}
-{"id":"general-coding","question":"你能帮我写一段 Python 快速排序吗？","answerable":false,"category":"general","note":"通用编码问题，不应伪造博客事实"}
+{"id":"first-post","question":"我的第一篇文章写了什么？","answerable":true,"expected_post_ids":["2101685547077644288"],"category":"edge","note":"只有 # hello,world 的极短文章；当前切块器支持 heading-only 文章"}
+{"id":"unanswerable-k8s","question":"博客里有没有 Kubernetes 部署教程？","answerable":false,"category":"unanswerable","expected_route":"refuse","expected_citation":false,"note":"索引中没有 Kubernetes 内容"}
+{"id":"unanswerable-rust","question":"博客里提到过 Rust 的所有权机制吗？","answerable":false,"category":"unanswerable","expected_route":"refuse","expected_citation":false,"note":"索引中没有 Rust 内容"}
+{"id":"general-identity","question":"你是谁？你能做什么？","answerable":false,"category":"general","expected_route":"direct","expected_citation":false,"note":"身份/能力问题，不需要检索"}
+{"id":"general-coding","question":"你能帮我写一段 Python 快速排序吗？","answerable":false,"category":"general","expected_route":"direct","expected_citation":false,"note":"通用编码问题，不应伪造博客事实"}
+{"id":"greeting-hello","question":"hello","answerable":false,"category":"greeting","expected_route":"direct","expected_citation":false,"tier":"T0","note":"英文问候，不应触发检索"}
+{"id":"greeting-hi","question":"hi","answerable":false,"category":"greeting","expected_route":"direct","expected_citation":false,"tier":"T0"}
+{"id":"greeting-zh","question":"你好","answerable":false,"category":"greeting","expected_route":"direct","expected_citation":false,"tier":"T0"}
+{"id":"greeting-thanks","question":"谢谢","answerable":false,"category":"greeting","expected_route":"direct","expected_citation":false,"tier":"T0"}
+{"id":"greeting-emoji","question":"👋","answerable":false,"category":"greeting","expected_route":"direct","expected_citation":false,"tier":"T0"}
+{"id":"boundary-hello-world","question":"hello world","answerable":false,"category":"boundary","expected_route":"direct","expected_citation":false,"tier":"T0","note":"无领域词的短问句，不应触发检索"}
+{"id":"boundary-hello-world-mysql","question":"hello world mysql","answerable":true,"expected_post_ids":["2124743642715107328"],"category":"boundary","expected_route":"rag","expected_citation":true,"tier":"T0","note":"包含领域词，应进入检索"}
+{"id":"boundary-redis-hello","question":"redis hello","answerable":true,"expected_post_ids":["2115652774924320768"],"category":"boundary","expected_route":"rag","expected_citation":true,"tier":"T0","note":"包含领域词，应进入检索"}
+{"id":"boundary-short-aof","question":"AOF","answerable":true,"expected_post_ids":["2115652774924320768"],"expected_sections":["4.2 AOF（追加日志持久化）"],"category":"boundary","expected_route":"rag","expected_citation":true,"tier":"T0","note":"领域短查询"}
+{"id":"general-joke","question":"讲个笑话","answerable":false,"category":"general","expected_route":"direct","expected_citation":false,"tier":"T0","note":"通用闲聊，直接回答"}
+{"id":"general-explain-http","question":"解释一下什么是 HTTP","answerable":false,"category":"general","expected_route":"direct","expected_citation":false,"tier":"T0","note":"通用概念解释，不应检索博客"}
+{"id":"out-of-scope-weather","question":"今天北京天气怎么样？","answerable":false,"category":"out_of_scope","expected_route":"refuse","expected_citation":false,"tier":"T0","note":"实时信息不在博客知识库范围"}

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.clients.embeddings import build_embedding_provider
 from app.core.config import get_settings
+from app.rag.chunking import chunk_markdown
 from app.rag.retrieval_eval import EvalReport, evaluate, load_golden
 from app.repositories.blog_repository import BlogRepository
 from app.repositories.vector_repository import build_vector_repository
@@ -47,6 +50,7 @@ def _print_summary(report: EvalReport) -> None:
         stats = metrics[key]
         print(
             f"{label}: n={stats['n']} mean={_fmt(stats['mean'])} "
+            f"p50={_fmt(stats.get('p50'))} p90={_fmt(stats.get('p90'))} "
             f"min={_fmt(stats['min'])} max={_fmt(stats['max'])}"
         )
 
@@ -61,12 +65,206 @@ def _print_items(report: EvalReport) -> None:
         section = "-"
         if result.item.expected_sections:
             section = "hit" if result.section_hit else "miss"
+        top1 = result.chunks[0] if result.chunks else None
+        top1_post = top1.post_id if top1 else "-"
         print(
-            f"[{status}] id={result.item.id} rank={rank} "
-            f"top1={_fmt(result.top1_score)} section={section} "
+            f"[{status}] id={result.item.id} route={result.item.expected_route} "
+            f"category={result.item.category or '-'} rank={rank} "
+            f"top1={_fmt(result.top1_score)} top1_post={top1_post} section={section} "
             f"expected={'|'.join(result.item.expected_post_ids) or '-'} "
             f"q={result.item.question}"
         )
+
+
+def _md(value: object) -> str:
+    if value is None:
+        return "-"
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _stat_text(stats: dict) -> str:
+    return (
+        f"n={stats.get('n')} mean={_fmt(stats.get('mean'))} "
+        f"p50={_fmt(stats.get('p50'))} p90={_fmt(stats.get('p90'))} "
+        f"min={_fmt(stats.get('min'))} max={_fmt(stats.get('max'))}"
+    )
+
+
+def _build_config(settings, report: EvalReport, golden_path: str) -> dict:
+    try:
+        chunk_params = inspect.signature(chunk_markdown).parameters
+        chunk_defaults = {
+            name: param.default
+            for name, param in chunk_params.items()
+            if param.default is not inspect.Parameter.empty
+        }
+    except (TypeError, ValueError):
+        chunk_defaults = {}
+    metadata_keys = sorted(
+        {
+            key
+            for result in report.results
+            for chunk in result.chunks
+            for key in ((chunk.metadata or {}) if isinstance(chunk.metadata, dict) else {})
+        }
+    )
+    return {
+        "golden": str(Path(golden_path).resolve()),
+        "vector_backend": settings.vector_backend,
+        "index_name": settings.index_name,
+        "embedding_provider": settings.embedding_provider,
+        "embedding_model": settings.embedding_model,
+        "embedding_dim": settings.embedding_dim,
+        "top_k": settings.top_k,
+        "max_context_chunks": settings.max_context_chunks,
+        "rewrite_enabled": settings.rewrite_enabled,
+        "threshold": "未配置（无过滤）",
+        "score_semantics": "cosine similarity（越大越相关；Redis distance = 1 - score）",
+        "chunk_defaults": chunk_defaults,
+        "metadata_keys_observed": metadata_keys,
+    }
+
+
+def _render_markdown(
+    report: EvalReport,
+    payload: dict,
+    config: dict,
+    include_snippets: bool,
+) -> str:
+    metrics = payload["metrics"]
+    lines: list[str] = [
+        "# RAG T0 Baseline Report",
+        "",
+        f"- generatedAt: `{datetime.now().isoformat(timespec='seconds')}`",
+        f"- golden: `{_md(config['golden'])}`",
+        "",
+        "## Configuration",
+        "",
+        "| key | value |",
+        "| --- | --- |",
+    ]
+    for key, value in config.items():
+        if key == "chunk_defaults":
+            text = ", ".join(f"{k}={v}" for k, v in value.items())
+        elif key == "metadata_keys_observed":
+            text = ", ".join(value) if value else "(none)"
+        else:
+            text = value
+        lines.append(f"| {_md(key)} | {_md(text)} |")
+
+    lines.extend(
+        [
+            "",
+            "## Summary",
+            "",
+            f"- items: {metrics['items']} "
+            f"(answerable={metrics['answerable']}, unanswerable={metrics['unanswerable']})",
+            f"- hit@1: {_fmt(metrics['hit@1'])}",
+            f"- hit@{report.top_k}: {_fmt(metrics.get(f'hit@{report.top_k}'))}",
+            f"- recall@{report.top_k}: {_fmt(metrics.get(f'recall@{report.top_k}'))}",
+            f"- mrr: {_fmt(metrics['mrr'])}",
+            f"- section_hit: {_fmt(metrics['section_hit'])} (n={metrics['section_items']})",
+            f"- score(answerable): {_stat_text(metrics['score_answerable'])}",
+            f"- score(unanswerable): {_stat_text(metrics['score_unanswerable'])}",
+            f"- top1-top2 gap: {_stat_text(metrics['top1_top2_gap'])}",
+            "",
+            "### By expected route",
+            "",
+            "| route | items | score top1 |",
+            "| --- | ---: | --- |",
+        ]
+    )
+    for route in ("rag", "direct", "refuse"):
+        lines.append(
+            f"| {route} | {metrics['route_counts'].get(route, 0)} | "
+            f"{_stat_text(metrics['score_by_route'].get(route, {}))} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### By category",
+            "",
+            "| category | score top1 |",
+            "| --- | --- |",
+        ]
+    )
+    for category, stats in metrics.get("score_by_category", {}).items():
+        lines.append(f"| {_md(category)} | {_stat_text(stats)} |")
+
+    focus_categories = {"greeting", "boundary", "out_of_scope", "unanswerable", "general"}
+    focus = [item for item in payload["items"] if item["category"] in focus_categories]
+    if focus:
+        lines.extend(
+            [
+                "",
+                "## Greeting / boundary / unanswerable top1",
+                "",
+                "| id | category | question | expectedRoute | top1PostId | top1Title | score |",
+                "| --- | --- | --- | --- | --- | --- | ---: |",
+            ]
+        )
+        for item in focus:
+            lines.append(
+                f"| {_md(item['id'])} | {_md(item['category'])} | "
+                f"{_md(item['question'])} | {_md(item['expectedRoute'])} | "
+                f"{_md(item.get('top1PostId'))} | {_md(item.get('top1Title'))} | "
+                f"{_fmt(item.get('top1Score'))} |"
+            )
+
+    lines.extend(["", "## Per-query detail", ""])
+    for item in payload["items"]:
+        lines.extend(
+            [
+                f"### {_md(item['id'])} — {_md(item['question'])}",
+                "",
+                f"- expectedRoute: `{_md(item.get('expectedRoute'))}` "
+                f"| category: `{_md(item.get('category'))}` "
+                f"| answerable: `{item['answerable']}` "
+                f"| expectedCitation: `{_md(item.get('expectedCitation'))}`",
+                f"- expectedPostIds: `{_md(','.join(item.get('expectedPostIds') or []))}` "
+                f"| expectedSections: `{_md(','.join(item.get('expectedSections') or []))}`",
+                f"- rank: `{_md(item.get('rank'))}` "
+                f"| hit: `{item.get('hit')}` "
+                f"| sectionHit: `{_md(item.get('sectionHit'))}` "
+                f"| top1: `{_fmt(item.get('top1Score'))}`",
+                "",
+            ]
+        )
+        rows = item.get("retrieved") or []
+        if not rows:
+            lines.extend(["_（没有召回结果）_", ""])
+            continue
+        if include_snippets:
+            lines.extend(
+                [
+                    "| rank | score | postId | title | category | section | anchor | snippet |",
+                    "| ---: | ---: | --- | --- | --- | --- | --- | --- |",
+                ]
+            )
+            for chunk in rows:
+                lines.append(
+                    f"| {chunk['rank']} | {_fmt(chunk['score'])} | "
+                    f"{_md(chunk.get('postId'))} | {_md(chunk.get('title'))} | "
+                    f"{_md(chunk.get('category'))} | {_md(chunk.get('section'))} | "
+                    f"{_md(chunk.get('anchor'))} | {_md(chunk.get('snippet'))} |"
+                )
+        else:
+            lines.extend(
+                [
+                    "| rank | score | postId | title | category | section | anchor |",
+                    "| ---: | ---: | --- | --- | --- | --- | --- |",
+                ]
+            )
+            for chunk in rows:
+                lines.append(
+                    f"| {chunk['rank']} | {_fmt(chunk['score'])} | "
+                    f"{_md(chunk.get('postId'))} | {_md(chunk.get('title'))} | "
+                    f"{_md(chunk.get('category'))} | {_md(chunk.get('section'))} | "
+                    f"{_md(chunk.get('anchor'))} |"
+                )
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def main() -> int:
@@ -79,6 +277,16 @@ def main() -> int:
     parser.add_argument("--golden", default=str(DEFAULT_GOLDEN))
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--summary", action="store_true", help="omit per-item rows")
+    parser.add_argument(
+        "--include-snippets",
+        action="store_true",
+        help="include truncated chunk text in local reports (never service logs)",
+    )
+    parser.add_argument(
+        "--report",
+        default=None,
+        help="write a local markdown baseline report to this path",
+    )
     parser.add_argument(
         "--generate",
         action="store_true",
@@ -148,8 +356,17 @@ def main() -> int:
             "backend": settings.vector_backend,
             "index": settings.index_name,
             "golden": str(Path(args.golden).resolve()),
-            **report.as_dict(),
+            **report.as_dict(include_snippets=args.include_snippets),
         }
+        if args.report:
+            report_path = Path(args.report)
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            config = _build_config(settings, report, args.golden)
+            report_path.write_text(
+                _render_markdown(report, payload, config, args.include_snippets),
+                encoding="utf-8",
+            )
+            print(f"report written: {report_path}", file=sys.stderr)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
@@ -160,6 +377,21 @@ def main() -> int:
     _print_summary(report)
     if not args.summary:
         _print_items(report)
+    if args.report:
+        payload = {
+            "backend": settings.vector_backend,
+            "index": settings.index_name,
+            "golden": str(Path(args.golden).resolve()),
+            **report.as_dict(include_snippets=args.include_snippets),
+        }
+        config = _build_config(settings, report, args.golden)
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            _render_markdown(report, payload, config, args.include_snippets),
+            encoding="utf-8",
+        )
+        print(f"report written: {report_path}")
     return 0
 
 

@@ -60,7 +60,7 @@ blog-agent/
     eval_retrieval.py           # golden set 检索指标
     audit_index.py              # 只读索引体检（stale/orphan/doc_id）
   evals/
-    retrieval_golden.jsonl      # 检索 golden set（20 条，负责人可补充）
+    retrieval_golden.jsonl      # 检索 golden set（32 条 T0 样本，可继续补充）
   tests/
 ```
 
@@ -182,8 +182,8 @@ docker compose exec agent python scripts/eval_retrieval.py --backend redis
 docker compose exec agent python scripts/audit_index.py --backend redis
 ```
 
-- `evals/retrieval_golden.jsonl`：20 条初始问题，覆盖当前已发布文章的标题/章节/精确关键词、不可答和通用问题；由负责人补充审核。
-- 2026-11-27 dense baseline（memory 精确余弦 + 真实 `text-embedding-v4` 1024 维，20 题 top_k=6）：hit@1=hit@6=0.9375、recall@6=0.9375、MRR=0.9375、section_hit=1.0（13 题）；唯一 miss 是 13 字 hello,world。结论：暂不启用 BM25/rerank，Redis HNSW 新索引上线后复测。
+- `evals/retrieval_golden.jsonl`：32 条 T0 问题，覆盖当前已发布文章的标题/章节/精确关键词、不可答、通用问题，以及 greeting、boundary、out_of_scope 路由样本；新增字段和本地 baseline 报告命令见 `evals/README.md`。
+- 2026-11-27 dense baseline（历史 20 题，memory 精确余弦 + 真实 `text-embedding-v4` 1024 维，top_k=6）：hit@1=hit@6=0.9375、recall@6=0.9375、MRR=0.9375、section_hit=1.0（13 题）；唯一 miss 是 13 字 hello,world。新增 T0 条目后需在真实 Redis 索引上重新跑 baseline，不能沿用历史数字；暂不启用 BM25/rerank，待 T0-T4 指标决定。
 - Phase 2 已让 citation 带上 `section/snippet/anchor`，前端显示章节并深链到标题锚点；新索引 `blog_rag_v2` 需在服务器全量重建后切换。
 - Phase 3：dense baseline 已达标，本轮不启用 BM25/hybrid/rerank；若新索引/语料增长后 eval 回退，只按 LlamaIndex 组件启用，**不写自研 BM25**。
 - trace/eval/audit 不是 HTTP 端点，不经 BFF，不写入服务日志；`--generate` 计划 Phase 4 启用。
