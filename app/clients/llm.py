@@ -64,7 +64,11 @@ class FakeLLM:
         return question
 
     def classify(self, question: str) -> tuple[str, str]:
-        return "rag", "unknown"
+        # Fake provider uses the deterministic fallback only for tests/offline.
+        from app.graph.rag_graph import rule_route
+
+        route, domain = rule_route(question)
+        return (route or "rag"), (domain or "unknown")
 
     def grade(
         self,
@@ -188,21 +192,28 @@ class OpenAICompatibleLLM:
             return question
 
     def classify(self, question: str) -> tuple[str, str]:
-        """Classify a query into a route and domain; rules handle most calls."""
+        """LLM/router decision; returns empty strings when unavailable."""
         if not self.api_key:
-            return "rag", "unknown"
+            return "", ""
         messages = [
             {
                 "role": "system",
                 "content": (
-                    "你是博客助手的查询路由器。只输出一个 JSON 对象，格式："
+                    "你是博客助手的查询路由器。根据用户最新问题判断意图，"
+                    "只输出一个 JSON 对象，格式："
                     '{"route":"rag|direct|greeting|history|refuse|clarify",'
-                    '"domain":"mysql|redis|leetcode|other|unknown"}。'
-                    "rag 表示需要检索博客文章；direct 表示通用问题/闲聊，不需要检索；"
-                    "greeting 表示问候/感谢；history 表示询问当前对话历史；"
-                    "refuse 表示实时信息或明显超出博客/助手范围；clarify 表示需要澄清。"
-                    "domain 只有在问题涉及对应技术领域时标注，否则 unknown/other。"
-                    "不要输出解释、Markdown 或问题原文。"
+                    '"domain":"mysql|redis|leetcode|other|unknown"}。\n'
+                    "route 定义：\n"
+                    "- rag：用户在询问博客文章里的具体事实、内容、观点、代码或经历，需要检索文章；\n"
+                    "- direct：问候/感谢、通用知识/技术/写作/闲聊、询问助手身份/能力/使用方式/"
+                    "引用机制等，不需要检索博客；即使问题里出现“文章”“博客”“引用”等词，"
+                    "只要它是在问助手能力或操作方式而不是询问文章内容，也应判为 direct；\n"
+                    "- greeting：纯问候/感谢/emoji；\n"
+                    "- history：询问当前对话的历史消息（如我上一句说了什么）；\n"
+                    "- refuse：实时信息（天气/新闻/股价）或明显超出博客与助手范围；\n"
+                    "- clarify：问题过于含糊，需要反问澄清。\n"
+                    "domain 仅在问题涉及对应技术领域时标注 mysql/redis/leetcode/other，"
+                    "否则 unknown。不要输出解释、Markdown 或问题原文。"
                 ),
             },
             {"role": "user", "content": f"问题：{question}"},
@@ -237,7 +248,7 @@ class OpenAICompatibleLLM:
                 return route, domain
         except Exception:
             pass
-        return "rag", "unknown"
+        return "", ""
 
     def grade(
         self,

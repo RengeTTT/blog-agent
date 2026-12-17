@@ -71,7 +71,7 @@ Agent 不保存会话；浏览器不支持客户端 `conversationId`/`history`�
 
 ### 3.1.1 回答策略（当前标准）
 
-- **路由优先**：每次请求先判断 `route`（`rag/direct/greeting/history/refuse/clarify`）与 `domain`（`mysql/redis/leetcode/other/unknown`）。规则优先（问候/感谢/emoji、history 正则、领域关键词），模糊时由 LLM 返回结构化 `{route, domain}`。
+- **路由优先**：每次请求先由 LangGraph Agentic RAG 路由节点使用 `ChatOpenAI.bind_tools` 决定是否调用 `retrieve_blog_posts`；有 tool_calls 才经 `ToolNode` 检索，无 tool_calls 直接走 direct 分支。模型也可调用 `decline_question` 表示越界/实时信息拒答。仅当 LLM 调用失败或返回非法结果时才使用确定性规则兜底（`fallback=True`）。询问助手能力/引用方式的问题即使包含“文章/博客”也应由模型判为 direct，不做关键词硬编码覆盖。
 - **不检索分支**：`greeting`（如 `hello`/`你好`/emoji/`hello world`）、`direct`（通用问题/闲聊）、`history`（明确询问对话历史）不执行检索；`refuse`（实时信息/越界）返回固定无答案；`rag` 才执行 `rewrite → retrieve → grade`。`hello world mysql`、`redis hello`、`AOF` 属于 `rag`。
 - **阈值与 Grader**：`RETRIEVAL_MIN_SCORE` 只对 `rag` 生效；过滤后无 contexts 返回固定无答案且不调用生成 LLM。开启 `GRADER_ENABLED` 后只把相关 contexts 交给生成；全部不相关时最多按 `MAX_REWRITE_RETRIES` 重试 rewrite，仍无结果则固定无答案、不产生 citation。grader 失败时回退到阈值/原始上下文。
 - **category 过滤**：开启 `CATEGORY_FILTER_ENABLED` 后，仅当 `route=rag` 且 `domain` 为 `mysql/redis/leetcode` 时使用 `category` 硬过滤；需要新索引 `blog_rag_v4`（含 `category TAG`）。
@@ -229,7 +229,7 @@ data: {"message":"检索服务暂时不可用"}
 
 ### 3.5 召回质量工具（非 HTTP API）
 
-- `scripts/trace_retrieval.py`：输入问题，只读检索，打印 rank、score、`post_id/title/section/anchor/node_id`、截断 snippet、最终 citation URL 与耗时。
+- `scripts/trace_retrieval.py`：输入问题，只读检索，打印 rank、score、`post_id/title/section/anchor/node_id`、截断 snippet、最终 citation URL 与耗时，以及离线 fallback router 的 route/domain/no_answer/grader 字段；离线 trace 使用 `FakeAgentModel`/规则兜底，不代表线上 LLM Router 决策。
 - `scripts/eval_retrieval.py`：读取 `evals/retrieval_golden.jsonl`，输出 hit@1/hit@k/recall@k/MRR、section 命中、可答/不可答分数分布、top1-top2 分差，以及 route/domain accuracy、cross-domain leakage、greeting bypass、false refusal/answer、no-answer accuracy；`--backend memory` 用于 CI，`--backend redis` 只读真实索引。
 - `scripts/eval_retrieval.py` 支持 `--min-score` 覆盖 `RETRIEVAL_MIN_SCORE` 与 `--scan-thresholds 0.45,0.50,0.55` 阈值扫描（rag hit/recall、false refusal、refuse false answer）；评估只读，不改变服务配置。
 - `scripts/audit_index.py`：只读检查 orphan/dangling/stale chunk、doc hash 缺失、重复 node id 和 Redis `doc_id` 回归；`--backend redis` 不写入索引。

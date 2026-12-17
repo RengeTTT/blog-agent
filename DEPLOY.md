@@ -43,7 +43,7 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 | `LLM_PROVIDER` | 是（真实 LLM） | `fake` / `openai`；百度等兼容接口使用 `openai` |
 | `LLM_BASE_URL` | 是（真实 LLM） | LLM（生成）OpenAI-compatible base URL；代码会自动追加 `/chat/completions` |
 | `LLM_API_KEY` | 是（真实 LLM） | LLM（生成）密钥；不进 Git/日志 |
-| `LLM_MODEL` | 是（真实 LLM） | 生成模型 |
+| `LLM_MODEL` | 是（真实 LLM） | 生成模型；Router/Grader/Rewrite 通过 LangChain `ChatOpenAI` 复用该 OpenAI-compatible 配置，模型需支持 tool calling / function calling |
 | `LLM_STREAM_INCLUDE_USAGE` | 否 | 默认 `true`：流式请求 `stream_options.include_usage`；网关不支持时设 `false`，回答仍流式但不发 usage |
 | `REWRITE_ENABLED` | 否 | 默认 `true`：有 BFF 注入的 history 时，用 LLM 生成独立检索 query；失败/关闭时回退原问题 |
 | `RETRIEVAL_MIN_SCORE` | 否 | 默认未配置（关闭）：仅对 `route=rag` 生效的余弦相似度下限；建议先用 `--scan-thresholds` 在 T0 上确认（候选约 `0.50`） |
@@ -213,10 +213,15 @@ docker compose exec agent python -m app.rag.ingest --incremental
 docker compose exec agent python scripts/trace_retrieval.py "Redis 怎么持久化？"
 
 # golden set 评估：hit@1/hit@k/recall@k/MRR/section 命中/分数分布 + route/domain 指标
-docker compose exec agent python scripts/eval_retrieval.py --backend redis
+# evals/ 不在生产镜像内，必须用 run 临时挂载（exec 不能追加 -v）
+docker compose run --rm -e INDEX_NAME=blog_rag_v4 \
+  -v "$PWD/evals:/app/evals:ro" agent \
+  python scripts/eval_retrieval.py --backend redis
 
 # 阈值扫描（不修改服务配置；用于选择 RETRIEVAL_MIN_SCORE）
-docker compose exec agent python scripts/eval_retrieval.py --backend redis --summary \
+docker compose run --rm -e INDEX_NAME=blog_rag_v4 \
+  -v "$PWD/evals:/app/evals:ro" agent \
+  python scripts/eval_retrieval.py --backend redis --summary \
   --scan-thresholds 0.45,0.50,0.55
 
 # 索引体检：orphan/dangling/stale chunk、doc hash、broken doc_id
@@ -225,7 +230,9 @@ docker compose exec agent python scripts/audit_index.py --backend redis
 
 - `evals/retrieval_golden.jsonl` 由项目负责人补充/审核；32 条 T0 样本覆盖当前已发布文章的标题、章节事实、数字/配置事实，以及不可答、通用、问候、边界与越界问题，并包含独立 `expected_domain`。
 - `--backend memory` 用于 CI/fake；`--backend redis` 只读真实索引，不写入、不调用 views/likes。
-- 路由/领域指标（规则 Router 离线预测）：route accuracy、domain accuracy、cross-domain leakage、greeting bypass、false refusal/answer、no-answer accuracy；阈值扫描输出 rag hit/recall/false refusal 与 refuse false answer。
+- 离线 trace 使用 `FakeAgentModel`/规则兜底，不能代表线上 LLM Router 决策；线上路由由 LangGraph `ToolNode` + `ChatOpenAI.bind_tools` 决定。
+- 离线路由/领域指标（由规则兜底 Router 预测，不能替代线上 LLM Router 实测）：route accuracy、domain accuracy、cross-domain leakage、greeting bypass、false refusal/answer、no-answer accuracy；阈值扫描输出 rag hit/recall/false refusal 与 refuse false answer。
+- 上线前需做真实模型 tool-calling 预检：确认 `ChatOpenAI.bind_tools([retrieve_blog_posts])` 能返回 `retrieve_blog_posts` tool call；若 provider 不支持，不要静默切回关键词路由。
 - 切换前可加 `--index-name blog_rag_v4` 只读验证新索引，不改变 `INDEX_NAME`；先确认 `audit_index.py` 无 stale/orphan/dangling/broken doc_id，再跑 eval。
 - 必做验收：新索引 `blog_rag_v4` 上 `run`/`stream` 路由一致（`hello` 不检索、`hello world mysql`/`redis hello`/`AOF` 走 rag）、rag Recall@k 相对 v3 下降 ≤5%、refuse 误答≈0、无答案不产生 citation。
 - 可选 `--generate` 用真实 LLM 统计 citation precision/recall 与 marker 有效率；当前未实现。
@@ -270,7 +277,8 @@ docker compose run --rm -e INDEX_NAME=blog_rag_v4 agent \
 # 3) 切换 INDEX_NAME 前只读验证新索引
 docker compose exec -e INDEX_NAME=blog_rag_v4 agent \
   python scripts/audit_index.py --backend redis
-docker compose exec -e INDEX_NAME=blog_rag_v4 agent \
+docker compose run --rm -e INDEX_NAME=blog_rag_v4 \
+  -v "$PWD/evals:/app/evals:ro" agent \
   python scripts/eval_retrieval.py --backend redis --summary \
   --scan-thresholds 0.45,0.50,0.55
 docker compose exec -e INDEX_NAME=blog_rag_v4 agent \
@@ -311,6 +319,7 @@ docker compose up -d --force-recreate agent
 | 现象 | 检查 |
 |---|---|
 | `FT._LIST` unknown command | Redis 镜像不含 Query Engine；换镜像 |
+| `eval_retrieval.py` 报 `/app/evals/retrieval_golden.jsonl` 不存在 | 生产镜像不包含 `evals/`；用 `docker compose run --rm -v "$PWD/evals:/app/evals:ro" ...` 挂载后执行，`exec` 不能追加 `-v` |
 | `/readyz` 503 | Redis Vector、索引、provider 初始化 |
 | SSE 无输出 | 是否使用 `StreamingResponse`、是否被代理缓冲 |
 | 索引无结果 | embedding 维度、索引名、published 过滤 |

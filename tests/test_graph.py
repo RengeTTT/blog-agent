@@ -403,6 +403,7 @@ class _NoCallLLM(FakeLLM):
         ("今天北京天气怎么样？", "refuse"),
         ("讲个笑话", "direct"),
         ("解释一下什么是 HTTP", "direct"),
+        ("文章里讲了什么？", "rag"),
         ("我上一句话是什么", "history"),
     ],
 )
@@ -444,7 +445,7 @@ def test_greeting_trace_is_skipped_and_not_rag(question):
     trace = graph.retrieve_with_trace(question)
 
     assert trace.skipped is True
-    assert trace.route == "greeting"
+    assert trace.route == "direct"
     assert trace.contexts == []
 
 
@@ -660,6 +661,39 @@ def test_llm_classify_fallback_runs_for_ambiguous_route():
     assert vectors.calls == []
 
 
+def test_llm_router_decides_capability_meta_question_without_retrieval():
+    class _MetaRouter(_HistoryQuestionLLM):
+        def classify(self, question):
+            return ("direct", "unknown")
+
+    vectors = _ScoredVectors([_scored_chunk()])
+    llm = _MetaRouter()
+    graph = RAGGraph(vectors, llm, top_k=4)
+    trace = graph.retrieve_with_trace("对于能够检索到文章的，你能否进行引用")
+    events = list(graph.stream_answer("对于能够检索到文章的，你能否进行引用"))
+
+    assert trace.route == "direct"
+    assert trace.skipped is True
+    assert trace.contexts == []
+    assert vectors.calls == []
+    assert llm.contexts == []
+    assert "citation" not in [event.kind for event in events]
+
+
+def test_rule_route_is_only_used_when_llm_classifier_is_unavailable():
+    class _BrokenRouter(FakeLLM):
+        def classify(self, question):
+            raise RuntimeError("router unavailable")
+
+    vectors = _ScoredVectors([_scored_chunk()])
+    graph = RAGGraph(vectors, _BrokenRouter(), top_k=4)
+    trace = graph.retrieve_with_trace("AOF")
+
+    assert trace.route == "rag"
+    assert trace.domain == "redis"
+    assert vectors.calls
+
+
 def test_short_query_preprocessor_changes_query_only_when_enabled():
     vectors = _ScoredVectors([_scored_chunk()])
     enabled = RAGGraph(
@@ -698,3 +732,38 @@ def test_threshold_no_context_does_not_retry_even_with_history():
     assert llm.stream_calls == []
     assert state["no_answer"] is True
     assert state["retry_count"] == 0
+
+
+def test_rag_graph_uses_langgraph_toolnode_and_records_tool_message():
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    state = build_graph().run("这个博客用什么部署？")
+
+    assert state["route"] == "rag"
+    assert any(
+        isinstance(message, AIMessage)
+        and any(
+            call.get("name") == "retrieve_blog_posts"
+            for call in (message.tool_calls or [])
+        )
+        for message in state["messages"]
+    )
+    assert any(
+        isinstance(message, ToolMessage) and message.name == "retrieve_blog_posts"
+        for message in state["messages"]
+    )
+    assert state["answer"]
+
+
+def test_fallback_router_sets_fallback_flag():
+    class _BrokenRouter(FakeLLM):
+        def classify(self, question):
+            raise RuntimeError("router unavailable")
+
+    vectors = _ScoredVectors([_scored_chunk()])
+    graph = RAGGraph(vectors, _BrokenRouter(), top_k=4)
+    trace = graph.retrieve_with_trace("AOF")
+
+    assert trace.router_fallback is True
+    assert trace.route == "rag"
+    assert trace.domain == "redis"

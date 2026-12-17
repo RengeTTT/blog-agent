@@ -49,6 +49,12 @@ def main() -> int:
             FakeLLM(),
             top_k=settings.top_k,
             max_context_chunks=settings.max_context_chunks,
+            rewrite_enabled=settings.rewrite_enabled,
+            retrieval_min_score=settings.retrieval_min_score,
+            grader_enabled=settings.grader_enabled,
+            category_filter_enabled=settings.category_filter_enabled,
+            short_query_rewrite_enabled=settings.short_query_rewrite_enabled,
+            max_rewrite_retries=settings.max_rewrite_retries,
         )
         trace = graph.retrieve_with_trace(args.question)
     except Exception as exc:
@@ -81,6 +87,12 @@ def main() -> int:
         "topK": trace.top_k,
         "elapsedMs": trace.elapsed_ms,
         "skipped": trace.skipped,
+        "route": trace.route,
+        "domain": trace.domain or "unknown",
+        "noAnswer": trace.no_answer,
+        "graderVerdict": trace.grader_verdict,
+        "routerFallback": trace.router_fallback,
+        "offlineRouter": "fallback-rule",
         "query": trace.search_query,
         "hits": rows,
     }
@@ -93,6 +105,12 @@ def main() -> int:
         f"backend={settings.vector_backend} index={settings.index_name} "
         f"top_k={trace.top_k} elapsed_ms={trace.elapsed_ms} "
         f"skipped={str(trace.skipped).lower()} hits={len(rows)}"
+    )
+    print(
+        f"route={trace.route} domain={trace.domain or 'unknown'} "
+        f"no_answer={str(trace.no_answer).lower()} "
+        f"grader={trace.grader_verdict} fallback={str(trace.router_fallback).lower()} "
+        "router=offline-fallback"
     )
     print(f"query={trace.search_query}")
     if not rows:

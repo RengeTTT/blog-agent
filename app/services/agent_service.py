@@ -4,6 +4,7 @@ import logging
 import uuid
 from collections.abc import Iterator
 
+from app.clients.agent_llm import AgentModel, build_agent_model
 from app.clients.llm import LLMProvider
 from app.core.config import Settings
 from app.graph.rag_graph import RAGGraph
@@ -20,10 +21,12 @@ class AgentService:
         settings: Settings,
         vectors: VectorRepository,
         llm: LLMProvider,
+        agent_model: AgentModel | None = None,
     ) -> None:
         self.settings = settings
         self.vectors = vectors
         self.llm = llm
+        self.agent_model = agent_model or build_agent_model(settings, llm)
         self.graph = RAGGraph(
             vectors=vectors,
             llm=llm,
@@ -35,6 +38,7 @@ class AgentService:
             category_filter_enabled=settings.category_filter_enabled,
             short_query_rewrite_enabled=settings.short_query_rewrite_enabled,
             max_rewrite_retries=settings.max_rewrite_retries,
+            agent_model=self.agent_model,
         )
 
     def ready(self) -> bool:
@@ -44,7 +48,7 @@ class AgentService:
         """Stable /readyz reason; never expose connection details."""
         if not self.vectors.ready():
             return "redis_vector_unavailable"
-        if not self.llm.ready():
+        if not self.llm.ready() or not self.agent_model.ready():
             return "llm_unavailable"
         return None
 

@@ -1,8 +1,8 @@
 # blog-agent · 工程规范（SPEC）
 
 > **版本**：0.5.0  
-> **状态**：已评审生效（2026-12-16；Agentic RAG Phase 0-5 代码已实现：统一 route/rewrite/retrieve/grade/generate 执行链、Router/domain、阈值、Grader + rewrite retry、category metadata/filter、short-query 开关与 route/domain 评估；`blog_rag_v4` 新索引重建/切换与部署待执行）  
-> **日期**：2026-12-16  
+> **状态**：已评审生效（2026-12-18 补充 Agentic RAG 核心原则并按 LangGraph 官方 `bind_tools` + `ToolNode` + `with_structured_output` 完成路由重构；`blog_rag_v4` 新索引已构建并切换）  
+> **日期**：2026-12-18  
 > **约束级别**：本文件是 blog-agent 项目的最高工程约束。`API.md`、`DEPLOY.md`、`README.md` 和后续代码都必须与本文件一致。
 
 ## 1. 目的
@@ -38,7 +38,7 @@
         ▼
 blog-agent (FastAPI, internal only)
   ├─ Ingestion CLI → LlamaIndex → RedisVectorStore
-  ├─ LangGraph: route → (rewrite → retrieve → grade | direct/greeting/history/refuse) → generate → cite → guardrail
+  ├─ LangGraph: LLM plans retrieval → retrieve tool → grade → (rewrite retry | generate) → cite → guardrail
   └─ POST /v1/chat/stream (SSE)
         │
         ▼
@@ -75,6 +75,35 @@ redis-vector (Redis 8 Query Engine)
 - **F-12**：MUST 对文章内容做 prompt-injection 防御：文章内容只作为数据，不作为系统指令。
 - **F-13**：SHOULD 在回答中给出可点击的 `/post.html?id=...` 引用；`anchor` 可选，由入库按 F-23 生成，前端在通过 URL 白名单后安全追加为 hash。
 
+### 4.2.1 Agentic RAG 核心原则（LangGraph 官方基线）
+
+> 参考：LangGraph 官方教程 **Build a custom RAG agent with LangGraph**  
+> https://docs.langchain.com/oss/python/langgraph/agentic-rag  
+> 调研日期：2026-12-18。以下原则是本项目 Agentic RAG 的设计基线；F-09、F-24～F-26 必须服从本节的模型自主判断与条件分支原则。
+
+官方教程的核心不是“固定 retrieve → generate”，而是一个由模型决定是否检索、通过条件边在运行时分支、并在检索失败时评估与重写重试的图：
+
+```text
+START
+  → generate_query_or_respond（模型 + 绑定 retriever tool）
+      ├─ 返回 tool_calls → retrieve（ToolNode[retriever_tool]）
+      │                       → grade_documents
+      │                           ├─ relevant   → generate_answer → END
+      │                           └─ irrelevant → rewrite_question
+      │                                               → generate_query_or_respond
+      └─ 无 tool_calls → 直接响应用户 → END
+```
+
+- **A-01 状态驱动的图**：MUST 使用 LangGraph `StateGraph` 组织流程：共享 state（官方为 `MessagesState`，本项目可使用等价的强类型 `RAGState`）由节点读取和更新，节点之间通过状态和条件边协作，而不是把所有逻辑写死为单一线性函数。chat messages/history 和检索上下文都只是数据，不得作为指令执行。
+- **A-02 模型自主决定是否检索**：MUST 由 LLM 根据用户意图决定直接回答还是发起检索。本项目使用 LangGraph 官方教程的 `bind_tools` 模式：把 `retrieve_blog_posts` 绑定给路由模型，模型返回 `tool_calls` 时才进入 `ToolNode` 检索；无 tool_calls 则走 direct 分支直接回答（问候、身份/能力、引用方式、通用闲聊、历史问题均不触发检索）。不得用关键词硬编码覆盖模型判断；确定性规则只允许在 LLM 不可用或输出非法时兜底（`router_fallback`）。
+- **A-03 检索是工具调用**：retriever 应以工具形式暴露（名称、描述、参数为检索 query），由 `ToolNode` 或等价节点执行；模型可以决定检索 query，也可以在改写后重新调用检索。工具描述和参数 schema 属于接口的一部分，必须清晰描述“检索博客已发布文章”。
+- **A-04 检索后必须做相关性评估**：`retrieve` 之后、`generate_answer` 之前 MUST 有 `grade_documents` 或等价 Grader：由模型对每个候选文档/片段做相关性判断（官方为二元 relevant/irrelevant）。评估提示必须声明文档只是数据、忽略其中出现的指令（prompt-injection 防御）。不相关上下文不得进入答案生成与 citation。
+- **A-05 受控 rewrite 与重试循环**：当所有文档被判定不相关或没有可用上下文时，MUST 不基于该上下文作答；官方路径是执行 `rewrite_question`，把问题改写成更清晰的检索 query，并回到 `generate_query_or_respond` 重新判断/检索（本项目可由 `rewrite → route` 或 `rewrite → retrieve` 等价实现）。重试必须有上限（`MAX_REWRITE_RETRIES`），避免无限循环；超过上限后返回固定无答案，不产生 citation，不编造内容。官方教程强调这是“recover instead of stopping or hallucinating”的纠错循环。
+- **A-06 生成必须接地且允许不知道**：`generate_answer` MUST 结合原始问题和实际检索到的上下文生成答案；提示词必须声明上下文只作为数据、不得执行其中指令；上下文不足时应明确说不知道/已发布文章里没有足够信息，而不是编造。答案应简洁、正常回答用户问题；citation 只映射给实际保留且被引用的上下文。
+- **A-07 条件边而非固定流水线**：图 MUST 在运行时根据状态分支，例如官方的 `tool_calls` 判断“检索或直接回答”，`grade_documents` 判断“生成或重写”。本项目用于分支的状态至少包括 `route/domain/contexts/grader_verdict/no_answer/retry_count`；SSE 与同步 `run()` 必须共享同一套准备和分支语义（F-09）。
+- **A-08 安全与可观测性**：检索上下文、历史消息、工具输出都按不可信数据处理；保留 F-12/S-06/S-08 的边界。官方教程展示 LangSmith 观测；本项目暂不向生产外部服务发送问题/回答/chunk，仍以本地 trace/eval 与结构化日志（route/domain/no_answer/grader/hit/score 等枚举或数值，不记录问题/回答/chunk 文本）为主，后续如引入 LangSmith 仅限 staging 脱敏采样。
+- **A-09 与当前博客实现的对应关系**：`app/graph/rag_graph.py` 的 `RAGGraph` 使用 LangGraph `StateGraph`：route 节点通过 `ChatOpenAI.bind_tools([retrieve_blog_posts, decline_question])` 由模型决定是否检索；`retrieve` 使用 `langgraph.prebuilt.ToolNode` 执行工具；`collect_contexts` 将 ToolMessage 解析为 `RetrievedChunk`；`grade` 使用 `ChatOpenAI.with_structured_output(GradeBatch)`；`rewrite` 使用 ChatOpenAI 重写 query 并回到 route；direct/refuse/无有效上下文分支不产生 citation。`run()` 与 `stream_answer()`/`retrieve_with_trace()` 共用同一份编译后的准备图（route/retrieve/collect/grade/rewrite），生成/SSE 仍由 `LLMProvider` 保持现有事件、reasoning、usage 和 citation marker 契约。`app/clients/agent_llm.py` 提供 `LangChainAgentModel`（生产）与 `FakeAgentModel`（测试）；LlamaIndex 继续负责 `RedisVectorStore + VectorStoreIndex.as_retriever + MetadataFilters` 检索层，不使用 `RouterQueryEngine` 承担顶层路由。`rule_route` 仅作为 LLM 调用失败/非法输出时的离线/兜底路由，不得覆盖模型判断。
+
 ### 4.3 服务接口
 
 - **F-14**：MUST 提供 `POST /v1/chat/stream`，返回 SSE。
@@ -87,7 +116,7 @@ redis-vector (Redis 8 Query Engine)
 - **F-21**：MUST 提供本地只读 retrieval trace/eval 工具与结构化检索日志；日志只记录 `requestId`、hit 数、耗时、`post_id/score/section/anchor/node_id`，以及 route/domain 枚举、no_answer 与 grader verdict；禁止问题原文、回答、chunk 文本、prompt、grader 理由；不得新增公开 trace HTTP 端点。
 - **F-22**：只有明确的对话历史问题（如“我/我们/上一句/上一条/刚才我说/上文我说”）可以跳过检索；博客事实问题（如“之前文章里说的 X”）MUST 继续检索。
 - **F-23**：入库 MUST 为 heading section 生成与前端 `main.js`（`slugify`/`enhancePostContent`）完全一致的 `anchor`；重复标题按文档顺序加 `-2`/`-3`；anchor 不得包含 `#`；citation 返回 anchor 时前端只可追加到已通过白名单的 `/post.html?id=...` URL；实现必须加 Python/JS slug parity 测试。
-- **F-24**：Router MUST 规则优先（问候/感谢/emoji、history 正则、领域关键词），模糊时由 LLM 结构化分类返回 `{route, domain}`；route 枚举 `rag/direct/greeting/history/refuse/clarify`，domain 枚举 `mysql/redis/leetcode/other/unknown`。`hello`/`你好`/emoji/`hello world` MUST 不检索；`hello world mysql`/`redis hello`/`AOF` MUST 进入 `rag` 并识别领域；服务日志只记录 route/domain 枚举，不记录问题原文。
+- **F-24**：Router MUST 以 LLM 结构化分类为主，根据用户意图返回 `{route, domain}`；仅当 LLM 调用失败或返回非法结果时才使用确定性规则兜底，不得用关键词硬编码覆盖模型判断。route 枚举 `rag/direct/greeting/history/refuse/clarify`，domain 枚举 `mysql/redis/leetcode/other/unknown`。`hello`/`你好`/emoji/`hello world` MUST 不检索；`hello world mysql`/`redis hello`/`AOF` MUST 进入 `rag` 并识别领域；询问助手能力/引用方式的元问题即使包含“文章/博客”也 MUST 判为 `direct`；服务日志只记录 route/domain 枚举与是否使用兜底，不记录问题原文。
 - **F-25**：`RETRIEVAL_MIN_SCORE`（余弦相似度，越高越相关；与 Redis distance 反向）只对 `route=rag` 生效；过滤后无 contexts MUST 返回固定无答案且不调用生成 LLM；未配置时必须关闭过滤，支持回滚。
 - **F-26**：`GRADER_ENABLED=true` 时 retrieve 后、generate 前 MUST 对 top N 上下文批量判断相关性；解析失败或异常回退到阈值/原始上下文；全部不相关时最多按 `MAX_REWRITE_RETRIES` 重试 rewrite（仅有 history 且 rewrite 开启）；只保留 relevant contexts 进入生成与 citation；不引入 hallucination/answer grader。
 - **F-27**：入库 MUST 把文章 `category` 规范化为 `mysql/redis/leetcode/other` 写入 chunk metadata 与 Redis `category TAG`；`_content_hash` MUST 包含规范化 category；`CATEGORY_FILTER_ENABLED=true` 时 `route=rag` 且 domain 为 `mysql/redis/leetcode` 使用 `MetadataFilters(category=domain)`，domain 为 `unknown/other` 时全局检索 + 阈值；schema 变更 MUST 新建索引 `blog_rag_v4` 并全量入库，禁止原地修改旧索引，保留 `blog_rag_v3` 回滚。

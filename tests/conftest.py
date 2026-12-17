@@ -35,6 +35,11 @@ def make_settings() -> Settings:
         embedding_dim=64,
         llm_provider="fake",
         internal_token=TOKEN,
+        retrieval_min_score=None,
+        grader_enabled=False,
+        category_filter_enabled=False,
+        short_query_rewrite_enabled=False,
+        max_rewrite_retries=1,
     )
 
 
