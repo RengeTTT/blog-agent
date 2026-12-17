@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
 
+from app.graph.rag_graph import rule_route
 from app.repositories.vector_repository import VectorRepository
 from app.schemas.documents import RetrievedChunk
 
@@ -19,6 +20,7 @@ class GoldenItem:
     category: str = ""
     note: str = ""
     expected_route: str = ""
+    expected_domain: str = ""
     expected_citation: bool | None = None
     tier: str = ""
 
@@ -29,9 +31,17 @@ class GoldenItem:
         if route not in ROUTES:
             raise ValueError(f"invalid expected_route: {route}")
         object.__setattr__(self, "expected_route", route)
+        domain = (self.expected_domain or "").strip().lower()
+        if not domain:
+            domain = "other" if self.answerable else "none"
+        if domain not in DOMAINS:
+            raise ValueError(f"invalid expected_domain: {domain}")
+        object.__setattr__(self, "expected_domain", domain)
 
 
 ROUTES = ("rag", "direct", "refuse")
+DOMAINS = ("mysql", "redis", "leetcode", "other", "none")
+_CANONICAL_DOMAINS = {"mysql", "redis", "leetcode"}
 
 
 def _default_route(answerable: bool, category: str) -> str:
@@ -50,10 +60,28 @@ class ItemResult:
     section_hit: bool | None
     top1_score: float | None
     top2_score: float | None
+    predicted_route: str = "rag"
+    predicted_domain: str = "none"
 
     @property
     def hit(self) -> bool:
         return self.rank is not None
+
+
+def _canonical_route(raw: str) -> str:
+    if raw in ("rag", ""):
+        return "rag"
+    if raw == "refuse":
+        return "refuse"
+    return "direct"
+
+
+def _predict_route_domain(question: str) -> tuple[str, str]:
+    raw_route, raw_domain = rule_route(question)
+    route = _canonical_route(raw_route)
+    if route != "rag":
+        return route, "none"
+    return route, raw_domain or "unknown"
 
 
 def load_golden(path: str | Path) -> list[GoldenItem]:
@@ -110,6 +138,12 @@ def load_golden(path: str | Path) -> list[GoldenItem]:
                 f"{source}:{lineno}: invalid expected_route {route!r}; "
                 f"expected one of {ROUTES}"
             )
+        domain = str(payload.get("expected_domain") or "").strip().lower()
+        if domain and domain not in DOMAINS:
+            raise ValueError(
+                f"{source}:{lineno}: invalid expected_domain {domain!r}; "
+                f"expected one of {DOMAINS}"
+            )
         citation = payload.get("expected_citation")
         if citation is not None and not isinstance(citation, bool):
             raise ValueError(
@@ -126,6 +160,7 @@ def load_golden(path: str | Path) -> list[GoldenItem]:
                 category=category,
                 note=str(payload.get("note") or ""),
                 expected_route=route,
+                expected_domain=domain,
                 expected_citation=citation,
                 tier=str(payload.get("tier") or ""),
             )
@@ -166,6 +201,7 @@ def evaluate(
     for item in items:
         chunks = tuple(vectors.retrieve(item.question, top_k))
         expected_posts = set(item.expected_post_ids)
+        predicted_route, predicted_domain = _predict_route_domain(item.question)
         results.append(
             ItemResult(
                 item=item,
@@ -178,6 +214,8 @@ def evaluate(
                 ),
                 top1_score=chunks[0].score if chunks else None,
                 top2_score=chunks[1].score if len(chunks) > 1 else None,
+                predicted_route=predicted_route,
+                predicted_domain=predicted_domain,
             )
         )
     return EvalReport(top_k=max(1, top_k), results=tuple(results))
@@ -211,12 +249,96 @@ def _score_stats(values: list[float]) -> dict:
     }
 
 
+def _is_no_answer(result: ItemResult, retrieval_min_score: float | None) -> bool:
+    if result.predicted_route == "refuse":
+        return True
+    if result.predicted_route != "rag":
+        return False
+    if not result.chunks:
+        return True
+    if (
+        retrieval_min_score is not None
+        and result.top1_score is not None
+        and result.top1_score < retrieval_min_score
+    ):
+        return True
+    return False
+
+
+def _retrieval_metrics(
+    results: list[ItemResult],
+    top_k: int,
+    retrieval_min_score: float | None = None,
+) -> dict:
+    def rate(values: list[float]) -> float | None:
+        return round(mean(values), 4) if values else None
+
+    def kept_chunks(result: ItemResult) -> tuple[RetrievedChunk, ...]:
+        if retrieval_min_score is None:
+            return result.chunks
+        return tuple(
+            chunk
+            for chunk in result.chunks
+            if float(chunk.score) >= retrieval_min_score
+        )
+
+    answerable = [result for result in results if result.item.answerable]
+    section_results = [
+        result for result in answerable if result.section_hit is not None
+    ]
+    section_hits = {
+        id(result): _section_hit(
+            kept_chunks(result),
+            set(result.item.expected_post_ids),
+            set(result.item.expected_sections),
+        )
+        for result in section_results
+    }
+    rank_under_threshold = {
+        id(result): _rank(
+            kept_chunks(result),
+            set(result.item.expected_post_ids),
+        )
+        for result in answerable
+    }
+    return {
+        "hit@1": rate(
+            [1.0 if rank_under_threshold[id(result)] == 1 else 0.0 for result in answerable]
+        ),
+        f"hit@{top_k}": rate(
+            [1.0 if rank_under_threshold[id(result)] is not None else 0.0 for result in answerable]
+        ),
+        f"recall@{top_k}": rate(
+            [
+                len(
+                    {chunk.post_id for chunk in kept_chunks(result) if chunk.post_id}
+                    & set(result.item.expected_post_ids)
+                )
+                / len(set(result.item.expected_post_ids))
+                for result in answerable
+            ]
+        ),
+        "mrr": rate(
+            [
+                1.0 / rank_under_threshold[id(result)]
+                if rank_under_threshold[id(result)]
+                else 0.0
+                for result in answerable
+            ]
+        ),
+        "section_hit": rate(
+            [1.0 if section_hits[id(result)] else 0.0 for result in section_results]
+        ),
+        "section_items": len(section_results),
+    }
+
+
 @dataclass(frozen=True)
 class EvalReport:
     top_k: int
     results: tuple[ItemResult, ...]
 
-    def summary(self) -> dict:
+    def summary(self, retrieval_min_score: float | None = None) -> dict:
         answerable = [result for result in self.results if result.item.answerable]
         unanswerable = [result for result in self.results if not result.item.answerable]
         section_results = [
@@ -289,6 +411,79 @@ class EvalReport:
             for category in category_names
         }
 
+        route_accuracy = rate(
+            [
+                1.0 if result.predicted_route == result.item.expected_route else 0.0
+                for result in self.results
+            ]
+        )
+        domain_items = [
+            result for result in self.results if result.item.expected_domain != "none"
+        ]
+        domain_accuracy = rate(
+            [
+                1.0
+                if result.predicted_domain == result.item.expected_domain
+                else 0.0
+                for result in domain_items
+            ]
+        )
+        greeting_items = [
+            result for result in self.results
+            if result.item.category == "greeting"
+        ]
+        greeting_bypass_rate = rate(
+            [
+                1.0 if result.predicted_route != "rag" else 0.0
+                for result in greeting_items
+            ]
+        )
+        expected_rag = [
+            result for result in self.results
+            if result.item.expected_route == "rag"
+        ]
+        expected_refuse = [
+            result for result in self.results
+            if result.item.expected_route == "refuse"
+        ]
+        false_refusal_rate = rate(
+            [
+                1.0 if _is_no_answer(result, retrieval_min_score) else 0.0
+                for result in expected_rag
+            ]
+        )
+        no_answer_accuracy = rate(
+            [
+                1.0 if _is_no_answer(result, retrieval_min_score) else 0.0
+                for result in expected_refuse
+            ]
+        )
+        false_answer_rate = (
+            None
+            if no_answer_accuracy is None
+            else round(1.0 - no_answer_accuracy, 4)
+        )
+        categorized_chunks = 0
+        leaking_chunks = 0
+        for result in self.results:
+            if not result.item.answerable:
+                continue
+            if result.item.expected_domain not in _CANONICAL_DOMAINS:
+                continue
+            for chunk in result.chunks:
+                meta = chunk.metadata if isinstance(chunk.metadata, dict) else {}
+                category = str(meta.get("category") or "").strip().lower()
+                if not category:
+                    continue
+                categorized_chunks += 1
+                if category != result.item.expected_domain:
+                    leaking_chunks += 1
+        cross_domain_leakage = (
+            round(leaking_chunks / categorized_chunks, 4)
+            if categorized_chunks
+            else 0.0
+        )
+
         return {
             "items": len(self.results),
             "answerable": len(answerable),
@@ -305,9 +500,45 @@ class EvalReport:
             "route_counts": route_counts,
             "score_by_route": score_by_route,
             "score_by_category": score_by_category,
+            "retrieval_min_score": retrieval_min_score,
+            "route_accuracy": route_accuracy,
+            "domain_accuracy": domain_accuracy,
+            "domain_items": len(domain_items),
+            "cross_domain_leakage": cross_domain_leakage,
+            "categorized_chunks": categorized_chunks,
+            "greeting_bypass_rate": greeting_bypass_rate,
+            "greeting_items": len(greeting_items),
+            "false_refusal_rate": false_refusal_rate,
+            "false_answer_rate": false_answer_rate,
+            "no_answer_accuracy": no_answer_accuracy,
+            "rag_route_metrics": _retrieval_metrics(
+                expected_rag, self.top_k, retrieval_min_score
+            ),
         }
 
-    def as_dict(self, include_snippets: bool = False) -> dict:
+    def threshold_scan(self, thresholds: list[float]) -> list[dict]:
+        rows = []
+        for threshold in thresholds:
+            summary = self.summary(retrieval_min_score=threshold)
+            rag = summary["rag_route_metrics"]
+            rows.append(
+                {
+                    "threshold": threshold,
+                    "rag_hit@1": rag["hit@1"],
+                    f"rag_hit@{self.top_k}": rag[f"hit@{self.top_k}"],
+                    f"rag_recall@{self.top_k}": rag[f"recall@{self.top_k}"],
+                    "rag_false_refusal_rate": summary["false_refusal_rate"],
+                    "refuse_false_answer_rate": summary["false_answer_rate"],
+                    "no_answer_accuracy": summary["no_answer_accuracy"],
+                }
+            )
+        return rows
+
+    def as_dict(
+        self,
+        include_snippets: bool = False,
+        retrieval_min_score: float | None = None,
+    ) -> dict:
         results = []
         for result in self.results:
             top = result.chunks[0] if result.chunks else None
@@ -317,6 +548,9 @@ class EvalReport:
                 "answerable": result.item.answerable,
                 "category": result.item.category,
                 "expectedRoute": result.item.expected_route,
+                "expectedDomain": result.item.expected_domain,
+                "predictedRoute": result.predicted_route,
+                "predictedDomain": result.predicted_domain,
                 "expectedCitation": result.item.expected_citation,
                 "tier": result.item.tier,
                 "expectedPostIds": list(result.item.expected_post_ids),
@@ -348,6 +582,6 @@ class EvalReport:
             results.append(row)
         return {
             "topK": self.top_k,
-            "metrics": self.summary(),
+            "metrics": self.summary(retrieval_min_score=retrieval_min_score),
             "items": results,
         }

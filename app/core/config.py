@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     max_message_chars: int = 500
     top_k: int = 6
     max_context_chunks: int = 8
+    retrieval_min_score: float | None = None
+    grader_enabled: bool = False
+    category_filter_enabled: bool = False
+    short_query_rewrite_enabled: bool = False
+    max_rewrite_retries: int = 1
 
 
 @lru_cache(maxsize=1)

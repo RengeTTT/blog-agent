@@ -1,7 +1,7 @@
 # blog-agent
 
 > 独立 RAG Agent 项目，与 `blog-nginx` 解耦。  
-> 当前状态：**聊天/SSE + 短期会话上下文已实现**；Java BFF 已接入（Compose 启用，生产状态以实际部署为准）。SPEC/API/DEPLOY **0.4.2** 已定义“溯源与召回质量”目标；**Phase 1/2 代码已实现**（trace/eval/audit、citation section/snippet/anchor、heading 级切块、新索引 schema），**Phase 3（BM25/rerank）dense baseline 已达标、暂不启用**；`blog_rag_v2` 重建/切换与部署待执行。
+> 当前状态：**聊天/SSE + 短期会话上下文 + Agentic RAG Phase 0-5 代码已实现**；Java BFF 已接入（Compose 启用，生产状态以实际部署为准）。SPEC/API/DEPLOY **0.5.0** 已定义 Router/domain、route 阈值、Grader + rewrite retry、category metadata/filter、short-query 开关与 route/domain 评估；`GRADER_ENABLED`/`CATEGORY_FILTER_ENABLED`/`SHORT_QUERY_REWRITE_ENABLED` 默认关闭，`RETRIEVAL_MIN_SCORE` 未配置。`blog_rag_v4` 新索引全量重建/切换与部署待执行；Phase 3（BM25/rerank）dense baseline 已达标、暂不启用。
 
 ## 文档
 
@@ -84,6 +84,22 @@ blog-agent/
 短期会话上下文由 Java BFF 管理（`assistant:conversation:*`，默认 7 天、8 条消息），
 Agent 只接收有界 `history`；可用 `REWRITE_ENABLED=false` 关闭历史感知的查询改写。
 
+Agentic RAG（0.5.0）新增配置默认保守：
+
+```dotenv
+# 留空/注释表示关闭阈值
+# RETRIEVAL_MIN_SCORE=0.50
+GRADER_ENABLED=false
+CATEGORY_FILTER_ENABLED=false
+SHORT_QUERY_REWRITE_ENABLED=false
+MAX_REWRITE_RETRIES=1
+```
+
+- `hello`/`你好`/emoji/`hello world` 走 `greeting` 不检索；`hello world mysql`、`redis hello`、`AOF` 走 `rag`。
+- `RETRIEVAL_MIN_SCORE` 只对 `rag` 生效；无有效上下文时固定无答案且不调用生成 LLM。
+- `GRADER_ENABLED=true` 时只把相关 contexts 交给生成；全部不相关时按 `MAX_REWRITE_RETRIES` 重试 rewrite；解析失败回退阈值上下文。
+- `CATEGORY_FILTER_ENABLED=true` 需要含 `category TAG` 的新索引 `blog_rag_v4`；Domain 为 `unknown/other` 时全局检索 + 阈值。
+
 ## 生产 Embedding（DashScope · LlamaIndex）
 
 Embedding 和 LLM 的凭据已经分开，不再复用 `LLM_BASE_URL` / `LLM_API_KEY`：
@@ -162,14 +178,14 @@ cd F:\AI-Tools\test\proj2\blog-agent
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-当前结果：**87 passed**（Phase 1/2 代码）。  
-测试覆盖：切块（fence/heading/锚点/heading-only）、published 过滤、增量/全量入库、stale 删除、RAGGraph 全流程/引用/通用问题/流式回退、短期 history 与 query rewrite、历史问题正反例、检索 trace/结构化日志脱敏、golden 指标、索引体检、新旧索引前缀隔离、citation section/snippet/越界 marker、Redis `ref_doc_id` 删除回归、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
+当前结果：**123 passed**（Agentic RAG Phase 0-5 代码）。  
+测试覆盖：切块（fence/heading/锚点/heading-only）、published 过滤、增量/全量入库、category 规范化/重建、stale 删除、RAGGraph 全流程/引用/通用问题/流式回退、短期 history 与 query rewrite、历史问题正反例、Router/domain/问候/越界、阈值过滤无答案、Grader + rewrite retry、category 过滤、short-query 开关、route/domain/阈值评估、检索 trace/结构化日志脱敏、golden 指标、索引体检、新旧索引前缀隔离、citation section/snippet/越界 marker、Redis `ref_doc_id` 删除回归、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
 
-0.4.x 待补验证：真实 Redis `FT._LIST`/新索引全量重建、服务器端 anchor 与前端 heading id 对比、真实 embedding/LLM 的 citation precision/recall。
+0.5.x 待补验证：真实 Redis `FT._LIST`/`blog_rag_v4` 全量重建、服务器端 anchor/category 与前端 heading id 对比、真实 embedding/LLM 的 Router/Grader/阈值扫描与 citation precision/recall。
 
-## 检索质量与引用溯源（Phase 1/2 代码已实现，索引与部署待执行）
+## 检索质量、Agentic RAG 与引用溯源（代码已实现，索引与部署待执行）
 
-规范见 `SPEC.md` F-20~F-23 与 `API.md §3.5`。已提供本地只读 trace/eval/audit、结构化检索日志、citation `section/snippet/anchor`、heading 级切块与锚点；当前检索仍是 dense vector，真实 embedding baseline 已达标，暂不加 BM25/rerank。
+规范见 `SPEC.md` F-20~F-29 与 `API.md §3.5`。已提供本地只读 trace/eval/audit、结构化检索日志、citation `section/snippet/anchor`、heading 级切块与锚点；0.5.0 增加了规则优先 Router/domain、route 阈值、Grader + 受控 rewrite retry、category metadata/`MetadataFilters`、short-query 开关和 route/domain/阈值评估。当前检索仍是 dense vector，真实 embedding baseline 已达标，暂不加 BM25/rerank。`run()` 与 `stream_answer()` 共用同一套 route/rewrite/retrieve/grade 准备逻辑。
 
 ```bash
 # 单条检索 trace（只读，容器内）
@@ -182,12 +198,13 @@ docker compose exec agent python scripts/eval_retrieval.py --backend redis
 docker compose exec agent python scripts/audit_index.py --backend redis
 ```
 
-- `evals/retrieval_golden.jsonl`：32 条 T0 问题，覆盖当前已发布文章的标题/章节/精确关键词、不可答、通用问题，以及 greeting、boundary、out_of_scope 路由样本；新增字段和本地 baseline 报告命令见 `evals/README.md`。
-- 2026-11-27 dense baseline（历史 20 题，memory 精确余弦 + 真实 `text-embedding-v4` 1024 维，top_k=6）：hit@1=hit@6=0.9375、recall@6=0.9375、MRR=0.9375、section_hit=1.0（13 题）；唯一 miss 是 13 字 hello,world。新增 T0 条目后需在真实 Redis 索引上重新跑 baseline，不能沿用历史数字；暂不启用 BM25/rerank，待 T0-T4 指标决定。
-- Phase 2 已让 citation 带上 `section/snippet/anchor`，前端显示章节并深链到标题锚点；新索引 `blog_rag_v2` 需在服务器全量重建后切换。
+- `evals/retrieval_golden.jsonl`：32 条 T0 问题，覆盖当前已发布文章的标题/章节/精确关键词、不可答、通用问题，以及 greeting、boundary、out_of_scope 路由样本；新增独立 `expected_domain` 字段与本地 baseline 报告命令见 `evals/README.md`。
+- 2026-11-27 dense baseline（历史 20 题，memory 精确余弦 + 真实 `text-embedding-v4` 1024 维，top_k=6）：hit@1=hit@6=0.9375、recall@6=0.9375、MRR=0.9375、section_hit=1.0（13 题）；唯一 miss 是 13 字 hello,world。T0 32 题真实索引 baseline 与阈值扫描需在服务器上重新跑，不能沿用历史数字；暂不启用 BM25/rerank，待 T0-T4 指标决定。
+- Phase 2 已让 citation 带上 `section/snippet/anchor`，前端显示章节并深链到标题锚点；0.5.0 的 `blog_rag_v4`（含 `category TAG`）需在服务器全量重建后切换，旧 `blog_rag_v3` 保留回滚。
+- 0.5.0 评估新增：route accuracy、domain accuracy、cross-domain leakage、greeting bypass、false refusal/answer、no-answer accuracy；`--scan-thresholds` 可比较 rag recall 与 refuse 误答。验收目标：rag Recall@k 相对 v3 下降 ≤5%、refuse 误答≈0、无答案不产生 citation。
 - Phase 3：dense baseline 已达标，本轮不启用 BM25/hybrid/rerank；若新索引/语料增长后 eval 回退，只按 LlamaIndex 组件启用，**不写自研 BM25**。
-- trace/eval/audit 不是 HTTP 端点，不经 BFF，不写入服务日志；`--generate` 计划 Phase 4 启用。
-- 切换前可用 `--index-name blog_rag_v2` 对新建索引做只读 trace/eval/audit，确认后再改 `INDEX_NAME`。
+- trace/eval/audit 不是 HTTP 端点，不经 BFF，不写入服务日志；`--generate` 暂未实现。
+- 切换前可用 `--index-name blog_rag_v4` 对新建索引做只读 trace/eval/audit，确认后再改 `INDEX_NAME`。
 
 ## 入库
 
@@ -223,7 +240,8 @@ docker compose logs -f agent
 - 真实 Redis Vector 集成未在本机执行，需在服务器验证 `MODULE LIST` / `FT._LIST`。
 - 短期会话上下文由 BFF 注入；Agent 不持久化会话，也没有跨会话长期记忆或摘要/compaction。
 - Phase 1/2 代码已实现：retrieval trace/eval/audit、结构化检索日志、历史问题正则收窄、citation `section/snippet/anchor`、heading 级切块与锚点、新索引 schema、Redis `ref_doc_id` 删除修复。
-- 部署待执行：`blog_rag_v2` 全量重建/切换、Agent 镜像、BFF jar、nginx 静态资源；旧索引仍可能含 `doc_id=None` 和 stale chunk。
+- Agentic RAG Phase 0-5 代码已实现：统一 graph/stream 准备链、Router/domain、route 阈值、Grader + rewrite retry、category metadata/filter、short-query 开关与 route/domain 评估；新索引 `blog_rag_v4` 与真实 LLM grader/路由联调待服务器执行。
+- 部署待执行：`blog_rag_v4` 全量重建/切换、Agent 镜像、BFF jar、nginx 静态资源；旧索引仍可能含 `doc_id=None` 和 stale chunk。
 - 召回仍为 dense vector；BM25/hybrid/rerank 只在 Phase 3 eval 未达标时按 LlamaIndex 组件启用，当前不加。
 - 可观测性/性能预算仍待后续；trace/eval/audit 只在本地 CLI，不新增公开端点。
 - 不执行 Git 初始化/提交；由项目负责人完成。

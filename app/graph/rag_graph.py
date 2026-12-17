@@ -36,6 +36,78 @@ _HISTORY_QUESTION_RE = re.compile(
 # 命中历史句式但同句提到文章/博客时，实际问的是文章内容，不能跳过检索。
 _ARTICLE_CONTEXT_RE = re.compile(r"文章|博客|帖子|正文|文中|原文|网页")
 
+_DOMAIN_KEYWORDS = {
+    "mysql": (
+        "mysql", "事务隔离", "acid", "innodb", "myisam", "mysqld", "sql",
+    ),
+    "redis": (
+        "redis", "aof", "rdb", "zset", "redisson", "缓存穿透", "缓存雪崩",
+        "缓存击穿", "分布式锁", "哨兵", "主从复制",
+    ),
+    "leetcode": (
+        "leetcode", "力扣", "两数之和", "接雨水", "lru", "岛屿数量",
+        "hot 100", "算法题",
+    ),
+}
+
+_BLOG_KEYWORDS = ("博客", "文章", "笔记", "本篇", "正文", "原文", "站点", "作者", "这篇")
+_GREETING_WORDS = {
+    "hello", "helloworld", "hi", "hey", "你好", "您好", "谢谢", "thanks",
+    "thankyou", "在吗", "早上好", "晚上好", "晚安", "你好吗", "👋", "🙂", "😊",
+}
+_GENERAL_RE = re.compile(
+    r"(?:讲个笑话|讲笑话|你是谁|你能做什么|你会什么|帮我写|写一段|写一个|"
+    r"解释一下|什么是|怎么理解|如何理解)"
+)
+_REFUSE_RE = re.compile(
+    r"(?:天气|气温|新闻|股价|股票|汇率|比分|实时|现在几点|今天.{0,8}怎么样|"
+    r"明天.{0,8}怎么样)"
+)
+
+
+def _clean_text(text: object) -> str:
+    return str(text or "").strip()
+
+
+def detect_domain(question: str) -> str | None:
+    text = _clean_text(question).casefold()
+    for domain, keywords in _DOMAIN_KEYWORDS.items():
+        if any(keyword.casefold() in text for keyword in keywords):
+            return domain
+    return None
+
+
+def _is_greeting(question: str) -> bool:
+    text = _clean_text(question)
+    compact = re.sub(r"[\s!！。,.，?？~～]+", "", text.casefold())
+    if compact in _GREETING_WORDS:
+        return True
+    return bool(text) and all(not ch.isalnum() for ch in text)
+
+
+def _is_short_query(question: str) -> bool:
+    text = _clean_text(question)
+    return 0 < len(text) <= 8
+
+
+def rule_route(question: str) -> tuple[str, str | None]:
+    """Cheap deterministic routing. Empty route means ambiguous."""
+    text = _clean_text(question)
+    if is_history_question(text):
+        return "history", None
+    domain = detect_domain(text)
+    if domain:
+        return "rag", domain
+    if any(keyword in text for keyword in _BLOG_KEYWORDS):
+        return "rag", None
+    if _REFUSE_RE.search(text):
+        return "refuse", None
+    if _is_greeting(text):
+        return "greeting", None
+    if _GENERAL_RE.search(text):
+        return "direct", None
+    return "", None
+
 
 def is_history_question(question: str) -> bool:
     match = _HISTORY_QUESTION_RE.search(str(question or ""))
@@ -115,7 +187,7 @@ class _CitationMarkerFilter:
 
 @dataclass(frozen=True)
 class RetrievalTrace:
-    """Result of the rewrite/retrieve stages, safe for local CLI output.
+    """Result of the route/rewrite/retrieve/grade stages, safe for CLI output.
 
     Never includes the question or chunk text; AgentService emits the
     structured log fields (SPEC F-21).
@@ -126,6 +198,10 @@ class RetrievalTrace:
     elapsed_ms: int
     top_k: int
     skipped: bool = False
+    route: str = "rag"
+    domain: str | None = None
+    no_answer: bool = False
+    grader_verdict: str = "skipped"
 
 
 @dataclass(frozen=True)
@@ -142,12 +218,23 @@ class GraphEvent:
 
 class RAGState(TypedDict, total=False):
     question: str
+    original_query: str
     search_query: str
     history: list[HistoryTurn]
+    route: str
+    domain: str
     skip_retrieval: bool
     contexts: list[RetrievedChunk]
+    graded_contexts: list[RetrievedChunk]
+    grader_verdict: str
+    no_answer: bool
+    retry_count: int
     answer: str
     citations: list[Citation]
+
+
+_VALID_ROUTES = {"rag", "direct", "greeting", "history", "refuse", "clarify"}
+_CANONICAL_DOMAINS = {"mysql", "redis", "leetcode"}
 
 
 class RAGGraph:
@@ -158,54 +245,205 @@ class RAGGraph:
         top_k: int = 6,
         max_context_chunks: int = 8,
         rewrite_enabled: bool = True,
+        retrieval_min_score: float | None = None,
+        grader_enabled: bool = False,
+        category_filter_enabled: bool = False,
+        short_query_rewrite_enabled: bool = False,
+        max_rewrite_retries: int = 1,
     ) -> None:
         self.vectors = vectors
         self.llm = llm
         self.top_k = max(1, min(top_k, max_context_chunks))
         self.rewrite_enabled = rewrite_enabled
+        self.retrieval_min_score = retrieval_min_score
+        self.grader_enabled = grader_enabled
+        self.category_filter_enabled = category_filter_enabled
+        self.short_query_rewrite_enabled = short_query_rewrite_enabled
+        self.max_rewrite_retries = max(0, int(max_rewrite_retries))
         self.graph = self._build()
 
     def _build(self):
         graph = StateGraph(RAGState)
+        graph.add_node("route", self._route)
         graph.add_node("rewrite", self._rewrite)
         graph.add_node("retrieve", self._retrieve)
+        graph.add_node("grade", self._grade)
         graph.add_node("generate", self._generate)
         graph.add_node("validate_citations", self._validate_citations)
         graph.add_node("guardrail", self._guardrail)
-        graph.add_edge(START, "rewrite")
+        graph.add_edge(START, "route")
+        graph.add_conditional_edges(
+            "route",
+            self._route_next,
+            {"rewrite": "rewrite", "generate": "generate"},
+        )
         graph.add_edge("rewrite", "retrieve")
-        graph.add_edge("retrieve", "generate")
+        graph.add_edge("retrieve", "grade")
+        graph.add_conditional_edges(
+            "grade",
+            self._grade_next,
+            {"rewrite": "rewrite", "generate": "generate"},
+        )
         graph.add_edge("generate", "validate_citations")
         graph.add_edge("validate_citations", "guardrail")
         graph.add_edge("guardrail", END)
         return graph.compile()
 
+    def _route(self, state: RAGState) -> dict:
+        question = str(state.get("question", "")).strip()
+        route, domain = rule_route(question)
+        if not route:
+            llm_domain = ""
+            try:
+                classified = self.llm.classify(question)
+                if isinstance(classified, (tuple, list)) and len(classified) == 2:
+                    route = str(classified[0] or "").strip().lower()
+                    llm_domain = str(classified[1] or "").strip().lower()
+                else:
+                    route = str(classified or "").strip().lower()
+            except Exception as exc:
+                logger.info("query classify unavailable error=%s", type(exc).__name__)
+                route = "rag"
+            if route not in _VALID_ROUTES:
+                route = "rag"
+            if llm_domain not in {"mysql", "redis", "leetcode", "other", "unknown"}:
+                llm_domain = ""
+            domain = domain or (llm_domain or None)
+        resolved_domain = domain or detect_domain(question) or "unknown"
+        return {
+            "original_query": question,
+            "search_query": question,
+            "route": route,
+            "domain": resolved_domain,
+            "skip_retrieval": route != "rag",
+            "contexts": [],
+            "graded_contexts": [],
+            "grader_verdict": "skipped",
+            "no_answer": route == "refuse",
+            "retry_count": 0,
+        }
+
+    def _route_next(self, state: RAGState) -> str:
+        return "rewrite" if state.get("route") == "rag" else "generate"
+
     def _rewrite(self, state: RAGState) -> dict:
         question = str(state.get("question", "")).strip()
+        if state.get("route") != "rag":
+            return {"search_query": question}
         history = state.get("history") or []
         if is_history_question(question):
             return {"search_query": question, "skip_retrieval": True}
-        if not history or not self.rewrite_enabled:
-            return {"search_query": question}
-        try:
-            query = self.llm.rewrite(question, history)
-        except Exception as exc:
-            logger.info("query rewrite unavailable error=%s", type(exc).__name__)
-            query = ""
-        return {"search_query": str(query or "").strip() or question}
+        if history and self.rewrite_enabled:
+            try:
+                query = self.llm.rewrite(question, history)
+            except Exception as exc:
+                logger.info("query rewrite unavailable error=%s", type(exc).__name__)
+                query = ""
+            return {"search_query": str(query or "").strip() or question}
+        if self.short_query_rewrite_enabled and _is_short_query(question):
+            return {
+                "search_query": f"用户搜索关键词：{question}。请根据技术文档知识库回答。"
+            }
+        return {"search_query": question}
+
+    def _category_for(self, state: RAGState) -> str | None:
+        if not self.category_filter_enabled:
+            return None
+        domain = str(state.get("domain") or "")
+        return domain if domain in _CANONICAL_DOMAINS else None
 
     def _retrieve(self, state: RAGState) -> dict:
-        if state.get("skip_retrieval"):
+        if state.get("route") != "rag" or state.get("skip_retrieval"):
             return {"contexts": []}
-        question = state.get("search_query") or state.get("question") or ""
-        return {"contexts": self.vectors.retrieve(question, self.top_k)}
+        query = state.get("search_query") or state.get("question") or ""
+        category = self._category_for(state)
+        if category:
+            contexts = self.vectors.retrieve(query, self.top_k, category=category)
+        else:
+            contexts = self.vectors.retrieve(query, self.top_k)
+        if self.retrieval_min_score is not None:
+            contexts = [
+                chunk
+                for chunk in contexts
+                if float(chunk.score) >= float(self.retrieval_min_score)
+            ]
+        return {"contexts": contexts}
+
+    def _grade(self, state: RAGState) -> dict:
+        route = state.get("route") or "rag"
+        contexts = list(state.get("contexts") or [])
+        retry_count = int(state.get("retry_count", 0))
+        if route != "rag":
+            return {
+                "contexts": contexts,
+                "graded_contexts": contexts,
+                "grader_verdict": "skipped",
+                "no_answer": route == "refuse",
+            }
+        if not contexts:
+            return {
+                "contexts": [],
+                "graded_contexts": [],
+                "grader_verdict": "skipped",
+                "no_answer": True,
+                "retry_count": retry_count,
+            }
+
+        verdict = "skipped"
+        if self.grader_enabled:
+            grade_failed = False
+            try:
+                flags = self.llm.grade(str(state.get("question") or ""), contexts)
+            except Exception as exc:
+                logger.info("retrieval grader unavailable error=%s", type(exc).__name__)
+                flags = None
+                grade_failed = True
+            if not isinstance(flags, list) or len(flags) != len(contexts):
+                # Grading failure must not drop already threshold-approved context.
+                flags = [True] * len(contexts)
+                grade_failed = True
+            kept = [chunk for chunk, flag in zip(contexts, flags) if flag]
+            if kept:
+                contexts = kept
+                verdict = "skipped" if grade_failed else "pass"
+            else:
+                contexts = []
+                verdict = "fail"
+
+        no_answer = not bool(contexts)
+        if no_answer and verdict == "fail":
+            retry_count += 1
+        return {
+            "contexts": contexts,
+            "graded_contexts": contexts,
+            "grader_verdict": verdict,
+            "no_answer": no_answer,
+            "retry_count": retry_count,
+        }
+
+    def _grade_next(self, state: RAGState) -> str:
+        if (
+            state.get("no_answer")
+            and state.get("grader_verdict") == "fail"
+            and state.get("route") == "rag"
+            and state.get("history")
+            and self.rewrite_enabled
+            and int(state.get("retry_count", 0)) <= self.max_rewrite_retries
+        ):
+            return "rewrite"
+        return "generate"
+
+    def _no_answer_text(self) -> str:
+        return "这个问题在已发布文章中没有足够的信息，暂时无法回答。"
 
     def _generate(self, state: RAGState) -> dict:
-        contexts = state.get("contexts") or []
+        route = state.get("route") or "rag"
+        if route == "refuse" or state.get("no_answer"):
+            return {"answer": self._no_answer_text(), "citations": []}
+        contexts = list(state.get("contexts") or [])
         question = state.get("question") or ""
-        # Let the model answer greetings/identity/general capability questions
-        # even when retrieval is empty. The prompt still forbids inventing blog
-        # facts when there is no supporting context.
+        # Direct/greeting/history branches reach generation without contexts;
+        # the system prompt allows normal chat and history-only answers.
         return {"answer": self.llm.complete(question, contexts, state.get("history"))}
 
     def _validate_citations(self, state: RAGState) -> dict:
@@ -240,27 +478,74 @@ class RAGGraph:
             answer = "这个问题暂时无法回答，请换一种问法。"
         return {"answer": answer, "citations": state.get("citations") or []}
 
+    def _prepare(
+        self,
+        question: str,
+        history: list[HistoryTurn] | None = None,
+    ) -> tuple[RAGState, RetrievalTrace]:
+        """Shared route/rewrite/retrieve/grade preparation for both entries.
+
+        `run()` executes the same node functions through the compiled graph.
+        `stream_answer()` calls this helper and then streams generation, so
+        route decisions, thresholds, category filters and grader retries cannot
+        drift between the two paths.
+        """
+        started = time.perf_counter()
+        state: RAGState = {
+            "question": question,
+            "history": history or [],
+            "retry_count": 0,
+        }
+        state.update(self._route(state))
+        if state.get("route") == "rag":
+            state.update(self._rewrite(state))
+            while True:
+                state.update(self._retrieve(state))
+                state.update(self._grade(state))
+                if not state.get("no_answer"):
+                    break
+                if (
+                    state.get("grader_verdict") == "fail"
+                    and state.get("history")
+                    and self.rewrite_enabled
+                    and int(state.get("retry_count", 0)) <= self.max_rewrite_retries
+                ):
+                    state.update(self._rewrite(state))
+                    continue
+                break
+        else:
+            state.update(
+                {
+                    "contexts": [],
+                    "graded_contexts": [],
+                    "grader_verdict": "skipped",
+                    "no_answer": state.get("route") == "refuse",
+                }
+            )
+        trace = RetrievalTrace(
+            search_query=str(state.get("search_query") or question),
+            contexts=list(state.get("contexts") or []),
+            elapsed_ms=int((time.perf_counter() - started) * 1000),
+            top_k=self.top_k,
+            skipped=state.get("route") != "rag",
+            route=str(state.get("route") or "rag"),
+            domain=state.get("domain"),
+            no_answer=bool(state.get("no_answer")),
+            grader_verdict=str(state.get("grader_verdict") or "skipped"),
+        )
+        return state, trace
+
     def retrieve_with_trace(
         self,
         question: str,
         history: list[HistoryTurn] | None = None,
     ) -> RetrievalTrace:
-        """Run rewrite/retrieve and return timing plus ranked contexts."""
-        started = time.perf_counter()
-        state: RAGState = {"question": question, "history": history or []}
-        state.update(self._rewrite(state))
-        skipped = bool(state.get("skip_retrieval"))
-        contexts = [] if skipped else self._retrieve(state).get("contexts") or []
-        return RetrievalTrace(
-            search_query=str(state.get("search_query") or question),
-            contexts=contexts,
-            elapsed_ms=int((time.perf_counter() - started) * 1000),
-            top_k=self.top_k,
-            skipped=skipped,
-        )
+        """Run route/rewrite/retrieve/grade and return timing plus contexts."""
+        _state, trace = self._prepare(question, history)
+        return trace
 
     def retrieve_contexts(self, question: str) -> list[RetrievedChunk]:
-        """Run the rewrite/retrieve stages for the streaming path."""
+        """Run the route/rewrite/retrieve/grade stages for the streaming path."""
         return self.retrieve_with_trace(question).contexts
 
     def _log_retrieval(self, request_id: str | None, trace: RetrievalTrace) -> None:
@@ -282,6 +567,18 @@ class RAGGraph:
         }
         logger.info("retrieval %s", json.dumps(payload, ensure_ascii=False))
 
+    def _log_route(self, request_id: str | None, trace: RetrievalTrace) -> None:
+        """Route metadata is enum-only; never log the question or chunks."""
+        logger.info(
+            "route requestId=%s route=%s domain=%s skipped=%s no_answer=%s grader=%s",
+            request_id,
+            trace.route,
+            trace.domain or "unknown",
+            trace.skipped,
+            trace.no_answer,
+            trace.grader_verdict,
+        )
+
     def citations_for(self, answer: str, contexts: list[RetrievedChunk]) -> list[Citation]:
         state: RAGState = {"answer": answer, "contexts": contexts}
         state.update(self._validate_citations(state))
@@ -300,16 +597,27 @@ class RAGGraph:
     ) -> Iterator[GraphEvent]:
         """Run the full pipeline for the streaming entry.
 
-        rewrite -> retrieve -> generate (stream) -> validate_citations ->
-        guardrail. The SSE layer only wraps these events with meta/done/error.
+        route -> rewrite -> retrieve -> grade -> generate (stream) ->
+        validate_citations -> guardrail. The SSE layer only wraps these events
+        with meta/done/error.
         """
         history = history or []
         if history:
-            # The rewrite/retrieval happens before the first content token.
+            # Route/rewrite/retrieval happens before the first content token.
             yield GraphEvent("status", {"stage": "thinking"})
-        trace = self.retrieve_with_trace(question, history)
+        state, trace = self._prepare(question, history)
         self._log_retrieval(request_id, trace)
-        contexts = trace.contexts
+        self._log_route(request_id, trace)
+        contexts = list(state.get("contexts") or [])
+        route = str(state.get("route") or "rag")
+        no_answer = route == "refuse" or bool(state.get("no_answer"))
+
+        if no_answer:
+            fixed = self._no_answer_text()
+            for start in range(0, len(fixed), 8):
+                yield GraphEvent("token", {"text": fixed[start:start + 8]})
+            return
+
         marker_filter = _CitationMarkerFilter(len(contexts))
 
         answer_parts: list[str] = []

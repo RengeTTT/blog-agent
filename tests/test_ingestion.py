@@ -99,3 +99,40 @@ def test_ingestion_indexes_heading_only_post():
     assert chunks[0].section == "hello,world"
     assert chunks[0].anchor == "helloworld"
     assert chunks[0].text == "hello,world"
+
+
+def test_normalize_category_maps_blog_categories():
+    from app.services.ingestion_service import normalize_category
+
+    assert normalize_category("MySQL") == "mysql"
+    assert normalize_category("Redis") == "redis"
+    assert normalize_category("LeetCode") == "leetcode"
+    assert normalize_category("力扣") == "leetcode"
+    assert normalize_category("Hello,World~") == "other"
+    assert normalize_category(None) == "other"
+
+
+def test_ingestion_stores_category_and_reindexes_when_category_changes():
+    embeddings = FakeEmbeddingProvider(64)
+    vectors = InMemoryVectorRepository(embeddings)
+    post = make_post("1", "文章", "正文" * 200)
+    post["category"] = "MySQL"
+    service = IngestionService(FakeBlog([post]), vectors, embeddings)
+
+    first = service.run()
+    refs = list(vectors.iter_chunk_refs())
+    chunks = vectors.retrieve("正文", 5)
+
+    assert first.indexed == 1
+    assert refs and all(ref.category == "mysql" for ref in refs)
+    assert chunks and all(chunk.metadata.get("category") == "mysql" for chunk in chunks)
+
+    post["category"] = "Redis"
+    second = service.run()
+    refs = list(vectors.iter_chunk_refs())
+    chunks = vectors.retrieve("正文", 5)
+
+    assert second.indexed == 1
+    assert second.skipped == 0
+    assert refs and all(ref.category == "redis" for ref in refs)
+    assert chunks and all(chunk.metadata.get("category") == "redis" for chunk in chunks)

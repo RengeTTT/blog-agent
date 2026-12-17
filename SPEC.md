@@ -1,8 +1,8 @@
 # blog-agent · 工程规范（SPEC）
 
-> **版本**：0.4.2  
-> **状态**：已评审生效（2026-11-27；0.4.0 规范目标，Phase 1/2 代码已实现，Phase 3 dense baseline 已达标、暂不启用 BM25/rerank；新索引切换与部署待执行）  
-> **日期**：2026-11-27  
+> **版本**：0.5.0  
+> **状态**：已评审生效（2026-12-16；Agentic RAG Phase 0-5 代码已实现：统一 route/rewrite/retrieve/grade/generate 执行链、Router/domain、阈值、Grader + rewrite retry、category metadata/filter、short-query 开关与 route/domain 评估；`blog_rag_v4` 新索引重建/切换与部署待执行）  
+> **日期**：2026-12-16  
 > **约束级别**：本文件是 blog-agent 项目的最高工程约束。`API.md`、`DEPLOY.md`、`README.md` 和后续代码都必须与本文件一致。
 
 ## 1. 目的
@@ -38,7 +38,7 @@
         ▼
 blog-agent (FastAPI, internal only)
   ├─ Ingestion CLI → LlamaIndex → RedisVectorStore
-  ├─ LangGraph: rewrite → retrieve → generate → cite → guardrail
+  ├─ LangGraph: route → (rewrite → retrieve → grade | direct/greeting/history/refuse) → generate → cite → guardrail
   └─ POST /v1/chat/stream (SSE)
         │
         ▼
@@ -66,7 +66,7 @@ redis-vector (Redis 8 Query Engine)
 ### 4.2 检索与生成
 
 - **F-08**：MUST 使用 LlamaIndex 构建索引和 retriever，不把最终答案生成交给 LlamaIndex QueryEngine。
-- **F-09**：MUST 按固定顺序执行 `rewrite → retrieve → generate → validate_citations → guardrail`，不得跳过阶段。线上 SSE 由 `RAGGraph.stream_answer` 统一入口执行完整流程（生成阶段可流式）；同步 `run()` 使用同一组阶段与编译后的 LangGraph StateGraph。
+- **F-09**：MUST 按路由结果执行统一流程：先做 `route` 与 `domain` 判定；`route=rag` 时执行 `rewrite → retrieve → grade`，grader/阈值无有效上下文时按 F-25/F-26 处理；`direct/greeting/history` 跳过检索直接生成，`refuse` 固定无答案；生成后统一执行 `validate_citations → guardrail`。线上 SSE 由 `RAGGraph.stream_answer` 执行同一套 route/rewrite/retrieve/grade 准备逻辑（生成阶段可流式）；同步 `run()` 使用同一组节点函数与编译后的 LangGraph StateGraph；两条入口不得出现路由、阈值、category 过滤或 grader 行为漂移。
 - **F-10**：MUST 区分博客事实与通用问题：
   - 博客事实（文章内容、观点、引用、作者经历等）MUST 以实际检索到的已发布文章为依据；检索不到或相关度不足时 MUST 明确说明“已发布文章里没有足够信息”，不得编造文章标题、URL、观点或经历。
   - 通用问题（问候、身份/模型/能力、通用知识、技术、写作、闲聊等）MAY 不依赖检索直接回答；不得把通用回答伪装成博客文章事实。
@@ -84,9 +84,15 @@ redis-vector (Redis 8 Query Engine)
 - **F-18**：MUST 支持 `X-Internal-Token`；没有有效 token 的请求必须拒绝。
 - **F-19**：MAY 接受 BFF 注入的短期 `history`（最多 12 条，role=user/assistant，单条 ≤2000 字符）；不得接受客户端 `conversationId`，不持久化会话。history 只用于查询改写与生成，不参与 citation。
 - **F-20**：citation MUST 来自实际检索结果，至少包含 `postId`、`title`、`url`；MAY 包含 `section`、`anchor`、`snippet`。`snippet` 为检索 chunk 摘要，≤300 字符；不得由模型编造。
-- **F-21**：MUST 提供本地只读 retrieval trace/eval 工具与结构化检索日志；日志只记录 `requestId`、hit 数、耗时、`post_id/score/section/anchor/node_id`，禁止问题、回答、chunk 文本、prompt；不得新增公开 trace HTTP 端点。
+- **F-21**：MUST 提供本地只读 retrieval trace/eval 工具与结构化检索日志；日志只记录 `requestId`、hit 数、耗时、`post_id/score/section/anchor/node_id`，以及 route/domain 枚举、no_answer 与 grader verdict；禁止问题原文、回答、chunk 文本、prompt、grader 理由；不得新增公开 trace HTTP 端点。
 - **F-22**：只有明确的对话历史问题（如“我/我们/上一句/上一条/刚才我说/上文我说”）可以跳过检索；博客事实问题（如“之前文章里说的 X”）MUST 继续检索。
 - **F-23**：入库 MUST 为 heading section 生成与前端 `main.js`（`slugify`/`enhancePostContent`）完全一致的 `anchor`；重复标题按文档顺序加 `-2`/`-3`；anchor 不得包含 `#`；citation 返回 anchor 时前端只可追加到已通过白名单的 `/post.html?id=...` URL；实现必须加 Python/JS slug parity 测试。
+- **F-24**：Router MUST 规则优先（问候/感谢/emoji、history 正则、领域关键词），模糊时由 LLM 结构化分类返回 `{route, domain}`；route 枚举 `rag/direct/greeting/history/refuse/clarify`，domain 枚举 `mysql/redis/leetcode/other/unknown`。`hello`/`你好`/emoji/`hello world` MUST 不检索；`hello world mysql`/`redis hello`/`AOF` MUST 进入 `rag` 并识别领域；服务日志只记录 route/domain 枚举，不记录问题原文。
+- **F-25**：`RETRIEVAL_MIN_SCORE`（余弦相似度，越高越相关；与 Redis distance 反向）只对 `route=rag` 生效；过滤后无 contexts MUST 返回固定无答案且不调用生成 LLM；未配置时必须关闭过滤，支持回滚。
+- **F-26**：`GRADER_ENABLED=true` 时 retrieve 后、generate 前 MUST 对 top N 上下文批量判断相关性；解析失败或异常回退到阈值/原始上下文；全部不相关时最多按 `MAX_REWRITE_RETRIES` 重试 rewrite（仅有 history 且 rewrite 开启）；只保留 relevant contexts 进入生成与 citation；不引入 hallucination/answer grader。
+- **F-27**：入库 MUST 把文章 `category` 规范化为 `mysql/redis/leetcode/other` 写入 chunk metadata 与 Redis `category TAG`；`_content_hash` MUST 包含规范化 category；`CATEGORY_FILTER_ENABLED=true` 时 `route=rag` 且 domain 为 `mysql/redis/leetcode` 使用 `MetadataFilters(category=domain)`，domain 为 `unknown/other` 时全局检索 + 阈值；schema 变更 MUST 新建索引 `blog_rag_v4` 并全量入库，禁止原地修改旧索引，保留 `blog_rag_v3` 回滚。
+- **F-28**：`SHORT_QUERY_REWRITE_ENABLED` 仅对无 history 的 `route=rag` 短查询/单关键词启用预处理；保留 `original_query`；服务日志不得记录问题原文；评估无明显收益时关闭。
+- **F-29**：`evals/retrieval_golden.jsonl` MUST 包含独立 `expected_domain` 字段；`scripts/eval_retrieval.py` MUST 输出 route/domain accuracy、cross-domain leakage、greeting bypass、false refusal/answer、no-answer accuracy 与阈值扫描；评估输出只到操作者终端。
 
 ## 5. 数据与索引
 
@@ -108,7 +114,8 @@ redis-vector (Redis 8 Query Engine)
 
 - Markdown 按标题/段落切块；**每个 chunk 只属于一个 heading section**，长 section 再按 400–700 字、80 字重叠切分，不跨 heading 合并。
 - 每个 chunk 至少包含：
-  `post_id`、`title`、`url`、`section`、`anchor`、`updated_at`、`published`。
+  `post_id`、`title`、`url`、`section`、`anchor`、`updated_at`、`published`、`category`。
+- `category` 来自文章分类并规范化为 `mysql/redis/leetcode/other`；缺失/未知归为 `other`。
 - 只索引 `published !== false` 的 chunks。
 - `section` 为 heading 文本；`anchor` 为该 heading 在前端文章 DOM 中的 id（生成规则见 F-23），无 heading 的内容不写 `anchor`。
 - `published_at` 取文章 `createdAt`（无则 `updatedAt`）。
@@ -124,6 +131,7 @@ redis-vector (Redis 8 Query Engine)
   doc_id TAG
   text TEXT
   post_id TAG
+  category TAG
   title TEXT
   section TAG
   anchor TAG
@@ -135,7 +143,7 @@ redis-vector (Redis 8 Query Engine)
 - `overwrite=False`；不得每次启动 drop 索引。
 - 更新文章：按真实 `doc_id` 删除旧 chunks 后重新写入；写入时必须保证 Redis 顶层 `doc_id` 为 post id（不能是 `None`），并有回归测试。
 - 删除/草稿：按 `doc_id` 删除 chunks。
-- `anchor`/`published`/`published_at` 等 schema 变更必须新建索引（如 `blog_rag_v2`）并全量入库，验证后再切换 `INDEX_NAME`；保留旧索引一个观察期，不得先删旧索引。
+- `anchor`/`published`/`published_at`/`category` 等 schema 变更必须新建索引并全量入库，验证后再切换 `INDEX_NAME`；本轮目标索引为 `blog_rag_v4`，保留 `blog_rag_v3` 一个观察期，不得先删旧索引或原地修改旧索引 schema。
 - 新旧索引必须使用不同 key 前缀：`blog_rag` 保持 `rag:chunk`，新索引使用 `rag_v2:<index_name>:chunk`（不以 `rag:chunk` 开头），避免观察期内两个索引互相扫到对方的 hash。
 - 换 embedding 模型或维度：同样新建索引并全量重建，不得原地混写。
 
@@ -174,7 +182,7 @@ redis-vector (Redis 8 Query Engine)
 - **S-03**：MUST NOT 持有、转发或记录 admin JWT。
 - **S-04**：Agent 无公网端口；仅允许内部服务调用。
 - **S-05**：`X-Internal-Token` 不得写入日志；密钥只从环境/Secret 读取。
-- **S-06**：日志默认不记录完整问题、回答、prompt、chunk 文本；只记录 `requestId`、耗时、token 用量、检索分数、`post_id/section/anchor/node_id`、错误类型。trace/eval CLI 输出只到操作者终端，不写入服务日志；异常日志只记录异常类，不记录可能含用户内容的 provider message。
+- **S-06**：日志默认不记录完整问题、回答、prompt、chunk 文本、grader 理由；只记录 `requestId`、耗时、token 用量、检索分数、`post_id/section/anchor/node_id`、route/domain 枚举、no_answer/grader verdict、错误类型。trace/eval CLI 输出只到操作者终端，不写入服务日志；异常日志只记录异常类，不记录可能含用户内容的 provider message。
 - **S-07**：citation 必须来自实际检索结果，禁止模型编造的 URL。
 - **S-08**：所有外部 URL/HTML 输出必须被视为不可信；前端只渲染文本/受控链接。
 
@@ -198,7 +206,8 @@ redis-vector (Redis 8 Query Engine)
 | D-03 | Agent 暴露 | **仅 Java BFF，经 `blog-assistant-net`；无公网端口** | 已确定 |
 | D-04 | 入库连接 | 公开 API；共享网络只用于 Java BFF，不用于入库 | 已确定 |
 | D-05 | Redis Vector | 独立 redis-vector / 共用主 Redis | 已确定：独立 redis-vector（已实现） |
-| D-06 | 召回算法 | dense + LlamaIndex；BM25/hybrid/rerank 仅在 eval 未达标时按 LlamaIndex 组件启用 | 已测量（2026-11-27，memory 精确余弦 + text-embedding-v4，20 题 top_k=6）：hit@1=hit@6=0.9375、MRR=0.9375、section_hit=1.0；唯一 miss 是 13 字 hello,world。暂不启用 BM25/rerank；新索引/语料增长后复测 |
+| D-06 | 召回算法 | dense + LlamaIndex；BM25/hybrid/rerank 仅在 eval 未达标时按 LlamaIndex 组件启用 | 已测量（2026-11-27，memory 精确余弦 + text-embedding-v4，20 题 top_k=6）：hit@1=hit@6=0.9375、MRR=0.9375、section_hit=1.0；唯一 miss 是 13 字 hello,world。T0 32 题基线已有本地报告；暂不启用 BM25/rerank；新索引/语料增长后复测 |
+| D-07 | Agentic RAG | Router/domain + route 阈值 + Grader/重试 + category 过滤；新建 `blog_rag_v4` | Phase 0-5 代码已实现（2026-12-16）；`GRADER_ENABLED`/`CATEGORY_FILTER_ENABLED`/`SHORT_QUERY_REWRITE_ENABLED` 默认关闭，`RETRIEVAL_MIN_SCORE` 未配置；新索引重建/切换待执行；LangSmith 暂不引入生产 |
 
 在本阶段实现中，如果没有新的决策记录，默认遵守：
 
@@ -224,9 +233,10 @@ redis-vector (Redis 8 Query Engine)
 - 通用问题可直接回答；涉及博客事实且无检索依据时明确说明不知道，不编造；citation 只来自检索结果且可打开。
 - 短期多轮：BFF 注入 history 后，追问能改写成独立检索 query；无 history 的旧请求行为不变。
 - 历史问题正/反例通过：明确的对话历史问题可跳过检索；博客事实问题不被误跳过。
-- retrieval trace/eval CLI 可查看 rank/score/post/section/anchor；golden set 输出 hit@k/MRR/section 命中与分数分布。
+- retrieval trace/eval CLI 可查看 rank/score/post/section/anchor；golden set 输出 hit@k/MRR/section 命中与分数分布、route/domain 指标、cross-domain leakage 与阈值扫描。
+- Router 将 greeting/边界/通用/越界问题分流；`hello`/`hello world` 不触发检索，`hello world mysql`/`redis hello`/`AOF` 进入 rag；阈值/grader 无有效上下文时不产生 citation，也不调用生成 LLM。
 - citation 显示文章 + 章节 + snippet；anchor 可通过前端白名单安全深链；越界 `[n]` 不进入 citation/最终答案。
-- 新索引包含 anchor/published/published_at，全量重建后无 stale chunk；旧索引可回滚。
+- 新索引 `blog_rag_v4` 包含 anchor/published/published_at/category，全量重建后无 stale chunk；旧索引 `blog_rag_v3` 可回滚。
 - dense baseline 达标时不添加 BM25/rerank；未达标时只通过 LlamaIndex 组件启用并有对比数据。
 - 流开始前的 400/401/404/405/415 与 `/readyz` 的稳定 reason 符合 API 契约。
 - Agent 无公网端口，内部 token 生效。
@@ -240,5 +250,5 @@ redis-vector (Redis 8 Query Engine)
 - LlamaIndex/RedisVL 版本兼容性需要锁定。
 - 本地 embedding 模型的内存/首启成本未定。
 - Java BFF/生产静态页已接入；Phase 2 已在 assistant 包内完成 citation 字段校验、前端 citation 展示和索引 schema 变更，未改现有博客业务。
-- 0.4.2 状态：Phase 1/2 代码已实现（本地 trace/eval/audit、结构化日志、历史问题正则、citation `section/snippet/anchor`、heading 级切块与锚点、`doc_id` 删除修复、新索引 schema）；`blog_rag_v2` 全量重建/切换、服务器真实 Redis 验证、前端静态资源与 BFF jar 部署尚未执行。Phase 3 已用真实 embedding 测得 dense baseline（hit@1=hit@6=0.9375、section_hit=1.0），暂不启用 BM25/rerank；新索引/语料增长后复测。长期记忆/会话摘要、N-04/N-05 性能预算仍在后续阶段。
+- 0.5.0 状态：Agentic RAG Phase 0-5 代码已实现（统一 route/rewrite/retrieve/grade/generate、Router/domain、route 阈值、Grader + 受控 rewrite 重试、category metadata/filter、short-query 开关、route/domain 评估与阈值扫描、123 个单元测试通过）；`blog_rag_v4` 全量重建/切换、服务器真实 Redis 验证、真实 LLM grader/路由联调与前端/BFF 部署尚未执行。0.4.2 的 Phase 1/2（trace/eval/audit、citation section/anchor/snippet、heading 级切块、doc_id 删除修复）保留。Phase 3 dense baseline 已达标，暂不启用 BM25/rerank；LangSmith 暂不引入生产。长期记忆/会话摘要、N-04/N-05 性能预算仍在后续阶段。
 - 博客公开 API 可能限流/受公网影响；需超时与重试。

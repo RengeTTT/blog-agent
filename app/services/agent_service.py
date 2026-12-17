@@ -30,6 +30,11 @@ class AgentService:
             top_k=settings.top_k,
             max_context_chunks=settings.max_context_chunks,
             rewrite_enabled=settings.rewrite_enabled,
+            retrieval_min_score=settings.retrieval_min_score,
+            grader_enabled=settings.grader_enabled,
+            category_filter_enabled=settings.category_filter_enabled,
+            short_query_rewrite_enabled=settings.short_query_rewrite_enabled,
+            max_rewrite_retries=settings.max_rewrite_retries,
         )
 
     def ready(self) -> bool:

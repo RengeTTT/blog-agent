@@ -30,6 +30,7 @@ class ChunkRef:
     anchor: str | None = None
     published: str = ""
     published_at: int | None = None
+    category: str = ""
 
 
 @dataclass
@@ -47,6 +48,7 @@ class ChunkRecord:
     anchor: str | None = None
     published: bool = True
     published_at: int | None = None
+    category: str = ""
 
     def to_metadata(self) -> dict[str, Any]:
         metadata = {
@@ -64,4 +66,6 @@ class ChunkRecord:
             metadata["anchor"] = self.anchor
         if self.published_at is not None:
             metadata["published_at"] = self.published_at
+        if self.category:
+            metadata["category"] = self.category
         return metadata

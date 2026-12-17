@@ -28,8 +28,8 @@ def _fmt(value: object) -> str:
     return str(value)
 
 
-def _print_summary(report: EvalReport) -> None:
-    metrics = report.summary()
+def _print_summary(report: EvalReport, retrieval_min_score: float | None = None) -> None:
+    metrics = report.summary(retrieval_min_score=retrieval_min_score)
     hit_at_k = metrics[f"hit@{report.top_k}"]
     recall_at_k = metrics[f"recall@{report.top_k}"]
     print(
@@ -41,6 +41,20 @@ def _print_summary(report: EvalReport) -> None:
         f"recall@{report.top_k}={_fmt(recall_at_k)} "
         f"mrr={_fmt(metrics['mrr'])} section_hit={_fmt(metrics['section_hit'])} "
         f"(n={metrics['section_items']})"
+    )
+    print(
+        f"route_accuracy={_fmt(metrics['route_accuracy'])} "
+        f"domain_accuracy={_fmt(metrics['domain_accuracy'])} (n={metrics['domain_items']}) "
+        f"cross_domain_leakage={_fmt(metrics['cross_domain_leakage'])} "
+        f"(chunks={metrics['categorized_chunks']})"
+    )
+    print(
+        f"greeting_bypass_rate={_fmt(metrics['greeting_bypass_rate'])} "
+        f"(n={metrics['greeting_items']}) "
+        f"false_refusal_rate={_fmt(metrics['false_refusal_rate'])} "
+        f"false_answer_rate={_fmt(metrics['false_answer_rate'])} "
+        f"no_answer_accuracy={_fmt(metrics['no_answer_accuracy'])} "
+        f"threshold={_fmt(retrieval_min_score)}"
     )
     for key, label in (
         ("score_answerable", "score(answerable)"),
@@ -69,6 +83,8 @@ def _print_items(report: EvalReport) -> None:
         top1_post = top1.post_id if top1 else "-"
         print(
             f"[{status}] id={result.item.id} route={result.item.expected_route} "
+            f"pred_route={result.predicted_route} domain={result.item.expected_domain} "
+            f"pred_domain={result.predicted_domain} "
             f"category={result.item.category or '-'} rank={rank} "
             f"top1={_fmt(result.top1_score)} top1_post={top1_post} section={section} "
             f"expected={'|'.join(result.item.expected_post_ids) or '-'} "
@@ -118,7 +134,16 @@ def _build_config(settings, report: EvalReport, golden_path: str) -> dict:
         "top_k": settings.top_k,
         "max_context_chunks": settings.max_context_chunks,
         "rewrite_enabled": settings.rewrite_enabled,
-        "threshold": "未配置（无过滤）",
+        "retrieval_min_score": settings.retrieval_min_score,
+        "grader_enabled": settings.grader_enabled,
+        "category_filter_enabled": settings.category_filter_enabled,
+        "short_query_rewrite_enabled": settings.short_query_rewrite_enabled,
+        "max_rewrite_retries": settings.max_rewrite_retries,
+        "threshold": (
+            settings.retrieval_min_score
+            if settings.retrieval_min_score is not None
+            else "未配置（无过滤）"
+        ),
         "score_semantics": "cosine similarity（越大越相关；Redis distance = 1 - score）",
         "chunk_defaults": chunk_defaults,
         "metadata_keys_observed": metadata_keys,
@@ -167,6 +192,16 @@ def _render_markdown(
             f"- score(answerable): {_stat_text(metrics['score_answerable'])}",
             f"- score(unanswerable): {_stat_text(metrics['score_unanswerable'])}",
             f"- top1-top2 gap: {_stat_text(metrics['top1_top2_gap'])}",
+            f"- route accuracy: {_fmt(metrics.get('route_accuracy'))}",
+            f"- domain accuracy: {_fmt(metrics.get('domain_accuracy'))} "
+            f"(n={metrics.get('domain_items', 0)})",
+            f"- cross-domain leakage: {_fmt(metrics.get('cross_domain_leakage'))} "
+            f"(categorized chunks={metrics.get('categorized_chunks', 0)})",
+            f"- greeting bypass rate: {_fmt(metrics.get('greeting_bypass_rate'))} "
+            f"(n={metrics.get('greeting_items', 0)})",
+            f"- false refusal rate: {_fmt(metrics.get('false_refusal_rate'))}",
+            f"- false answer rate: {_fmt(metrics.get('false_answer_rate'))}",
+            f"- no-answer accuracy: {_fmt(metrics.get('no_answer_accuracy'))}",
             "",
             "### By expected route",
             "",
@@ -192,6 +227,28 @@ def _render_markdown(
     for category, stats in metrics.get("score_by_category", {}).items():
         lines.append(f"| {_md(category)} | {_stat_text(stats)} |")
 
+    scan = payload.get("thresholdScan") or []
+    if scan:
+        lines.extend(
+            [
+                "",
+                "### Threshold scan",
+                "",
+                "| threshold | rag hit@1 | rag hit@k | rag recall@k | rag false refusal | refuse false answer | no-answer accuracy |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for row in scan:
+            lines.append(
+                f"| {_fmt(row.get('threshold'))} | "
+                f"{_fmt(row.get('rag_hit@1'))} | "
+                f"{_fmt(row.get(f'rag_hit@{report.top_k}'))} | "
+                f"{_fmt(row.get(f'rag_recall@{report.top_k}'))} | "
+                f"{_fmt(row.get('rag_false_refusal_rate'))} | "
+                f"{_fmt(row.get('refuse_false_answer_rate'))} | "
+                f"{_fmt(row.get('no_answer_accuracy'))} |"
+            )
+
     focus_categories = {"greeting", "boundary", "out_of_scope", "unanswerable", "general"}
     focus = [item for item in payload["items"] if item["category"] in focus_categories]
     if focus:
@@ -200,14 +257,16 @@ def _render_markdown(
                 "",
                 "## Greeting / boundary / unanswerable top1",
                 "",
-                "| id | category | question | expectedRoute | top1PostId | top1Title | score |",
-                "| --- | --- | --- | --- | --- | --- | ---: |",
+                "| id | category | question | expectedRoute | predictedRoute | expectedDomain | predictedDomain | top1PostId | top1Title | score |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | ---: |",
             ]
         )
         for item in focus:
             lines.append(
                 f"| {_md(item['id'])} | {_md(item['category'])} | "
                 f"{_md(item['question'])} | {_md(item['expectedRoute'])} | "
+                f"{_md(item.get('predictedRoute'))} | {_md(item.get('expectedDomain'))} | "
+                f"{_md(item.get('predictedDomain'))} | "
                 f"{_md(item.get('top1PostId'))} | {_md(item.get('top1Title'))} | "
                 f"{_fmt(item.get('top1Score'))} |"
             )
@@ -219,6 +278,9 @@ def _render_markdown(
                 f"### {_md(item['id'])} — {_md(item['question'])}",
                 "",
                 f"- expectedRoute: `{_md(item.get('expectedRoute'))}` "
+                f"| predictedRoute: `{_md(item.get('predictedRoute'))}` "
+                f"| expectedDomain: `{_md(item.get('expectedDomain'))}` "
+                f"| predictedDomain: `{_md(item.get('predictedDomain'))}` "
                 f"| category: `{_md(item.get('category'))}` "
                 f"| answerable: `{item['answerable']}` "
                 f"| expectedCitation: `{_md(item.get('expectedCitation'))}`",
@@ -267,6 +329,30 @@ def _render_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _write_report(
+    path: str,
+    report: EvalReport,
+    payload: dict,
+    config: dict,
+    include_snippets: bool,
+) -> bool:
+    try:
+        report_path = Path(path)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            _render_markdown(report, payload, config, include_snippets),
+            encoding="utf-8",
+        )
+        return True
+    except OSError as exc:
+        print(
+            f"report write failed: {type(exc).__name__}: {exc} "
+            "(use --user 0 with docker compose run or write to a writable path)",
+            file=sys.stderr,
+        )
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read-only golden-set retrieval evaluation (no HTTP, no writes)."
@@ -292,6 +378,17 @@ def main() -> int:
         action="store_true",
         help="citation precision/recall (requires Phase 2 citation fields)",
     )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="override RETRIEVAL_MIN_SCORE for threshold-aware metrics",
+    )
+    parser.add_argument(
+        "--scan-thresholds",
+        default=None,
+        help="comma-separated cosine thresholds to scan, e.g. 0.45,0.50,0.55",
+    )
     args = parser.parse_args()
 
     if args.generate:
@@ -316,6 +413,22 @@ def main() -> int:
         updates["index_name"] = args.index_name
     if args.top_k:
         updates["top_k"] = args.top_k
+    if args.min_score is not None:
+        updates["retrieval_min_score"] = args.min_score
+    scan_values: list[float] = []
+    if args.scan_thresholds:
+        try:
+            scan_values = [
+                float(part.strip())
+                for part in args.scan_thresholds.split(",")
+                if part.strip()
+            ]
+        except ValueError:
+            print("invalid --scan-thresholds; expected comma-separated floats", file=sys.stderr)
+            return 2
+        if not scan_values:
+            print("--scan-thresholds is empty", file=sys.stderr)
+            return 2
     if updates:
         settings = settings.model_copy(update=updates)
 
@@ -351,30 +464,46 @@ def main() -> int:
         print(f"evaluation failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
+    threshold_scan = report.threshold_scan(scan_values) if scan_values else []
     if args.json:
         payload = {
             "backend": settings.vector_backend,
             "index": settings.index_name,
             "golden": str(Path(args.golden).resolve()),
-            **report.as_dict(include_snippets=args.include_snippets),
+            **report.as_dict(
+                include_snippets=args.include_snippets,
+                retrieval_min_score=settings.retrieval_min_score,
+            ),
+            "thresholdScan": threshold_scan,
         }
         if args.report:
-            report_path = Path(args.report)
-            report_path.parent.mkdir(parents=True, exist_ok=True)
             config = _build_config(settings, report, args.golden)
-            report_path.write_text(
-                _render_markdown(report, payload, config, args.include_snippets),
-                encoding="utf-8",
-            )
-            print(f"report written: {report_path}", file=sys.stderr)
+            if not _write_report(
+                args.report, report, payload, config, args.include_snippets
+            ):
+                return 2
+            print(f"report written: {args.report}", file=sys.stderr)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     print(
         f"golden={Path(args.golden).resolve()} backend={settings.vector_backend} "
-        f"index={settings.index_name} top_k={report.top_k}"
+        f"index={settings.index_name} top_k={report.top_k} "
+        f"min_score={_fmt(settings.retrieval_min_score)}"
     )
-    _print_summary(report)
+    _print_summary(report, settings.retrieval_min_score)
+    if threshold_scan:
+        print("threshold_scan:")
+        for row in threshold_scan:
+            print(
+                f"  t={_fmt(row['threshold'])} "
+                f"rag_hit@1={_fmt(row['rag_hit@1'])} "
+                f"rag_hit@{report.top_k}={_fmt(row[f'rag_hit@{report.top_k}'])} "
+                f"rag_recall@{report.top_k}={_fmt(row[f'rag_recall@{report.top_k}'])} "
+                f"rag_false_refusal={_fmt(row['rag_false_refusal_rate'])} "
+                f"refuse_false_answer={_fmt(row['refuse_false_answer_rate'])} "
+                f"no_answer_acc={_fmt(row['no_answer_accuracy'])}"
+            )
     if not args.summary:
         _print_items(report)
     if args.report:
@@ -382,16 +511,18 @@ def main() -> int:
             "backend": settings.vector_backend,
             "index": settings.index_name,
             "golden": str(Path(args.golden).resolve()),
-            **report.as_dict(include_snippets=args.include_snippets),
+            **report.as_dict(
+                include_snippets=args.include_snippets,
+                retrieval_min_score=settings.retrieval_min_score,
+            ),
+            "thresholdScan": threshold_scan,
         }
         config = _build_config(settings, report, args.golden)
-        report_path = Path(args.report)
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(
-            _render_markdown(report, payload, config, args.include_snippets),
-            encoding="utf-8",
-        )
-        print(f"report written: {report_path}")
+        if not _write_report(
+            args.report, report, payload, config, args.include_snippets
+        ):
+            return 2
+        print(f"report written: {args.report}")
     return 0
 
 

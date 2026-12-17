@@ -235,3 +235,110 @@ def test_as_dict_can_include_truncated_snippet():
 
     assert "snippet" not in seeded["items"][0]["retrieved"][0]
     assert len(with_snippet["items"][0]["retrieved"][0]["snippet"]) == 160
+
+def test_project_golden_set_has_expected_domains():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "evals"
+        / "retrieval_golden.jsonl"
+    )
+    by_id = {item.id: item for item in load_golden(path)}
+
+    assert by_id["redis-aof"].expected_domain == "redis"
+    assert by_id["mysql-acid"].expected_domain == "mysql"
+    assert by_id["leetcode-lru"].expected_domain == "leetcode"
+    assert by_id["first-post"].expected_domain == "other"
+    assert by_id["greeting-hello"].expected_domain == "none"
+    assert by_id["boundary-hello-world-mysql"].expected_domain == "mysql"
+    assert by_id["boundary-redis-hello"].expected_domain == "redis"
+    assert by_id["out-of-scope-weather"].expected_domain == "none"
+
+
+def test_load_golden_rejects_invalid_domain(tmp_path: Path):
+    path = tmp_path / "golden.jsonl"
+    path.write_text(
+        '{"id":"a","question":"q","expected_post_ids":["p"],'
+        '"expected_domain":"sqlite"}\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="invalid expected_domain"):
+        load_golden(path)
+
+
+def test_summary_and_threshold_scan_include_route_and_domain_metrics():
+    chunk = _chunk("p1", score=0.8)
+    chunk.metadata = {"category": "mysql"}
+    items = [
+        GoldenItem(
+            id="mysql",
+            question="MySQL 事务隔离级别",
+            expected_post_ids=("p1",),
+            category="section",
+            expected_domain="mysql",
+        ),
+        GoldenItem(
+            id="hello",
+            question="hello",
+            answerable=False,
+            category="greeting",
+            expected_route="direct",
+            expected_domain="none",
+        ),
+        GoldenItem(
+            id="weather",
+            question="今天北京天气怎么样？",
+            answerable=False,
+            category="out_of_scope",
+            expected_route="refuse",
+            expected_domain="none",
+        ),
+    ]
+    report = evaluate(
+        _Vectors({"MySQL 事务隔离级别": [chunk]}),
+        items,
+        top_k=4,
+    )
+
+    summary = report.summary()
+    assert summary["route_accuracy"] == 1.0
+    assert summary["domain_accuracy"] == 1.0
+    assert summary["domain_items"] == 1
+    assert summary["cross_domain_leakage"] == 0.0
+    assert summary["greeting_bypass_rate"] == 1.0
+    assert summary["false_refusal_rate"] == 0.0
+    assert summary["false_answer_rate"] == 0.0
+    assert summary["no_answer_accuracy"] == 1.0
+
+    scan = report.threshold_scan([0.5, 0.9])
+    assert scan[0]["rag_recall@4"] == 1.0
+    assert scan[0]["rag_false_refusal_rate"] == 0.0
+    assert scan[1]["rag_recall@4"] == 0.0
+    assert scan[1]["rag_false_refusal_rate"] == 1.0
+
+    payload = report.as_dict(retrieval_min_score=0.9)
+    assert payload["items"][0]["expectedDomain"] == "mysql"
+    assert payload["items"][0]["predictedRoute"] == "rag"
+    assert payload["items"][0]["predictedDomain"] == "mysql"
+    assert payload["metrics"]["retrieval_min_score"] == 0.9
+
+
+def test_cross_domain_leakage_counts_mismatched_categorized_chunks():
+    wrong = _chunk("p2", score=0.8)
+    wrong.metadata = {"category": "redis"}
+    right = _chunk("p1", score=0.7)
+    right.metadata = {"category": "mysql"}
+    report = evaluate(
+        _Vectors({"MySQL 事务": [wrong, right]}),
+        [
+            GoldenItem(
+                id="mysql",
+                question="MySQL 事务",
+                expected_post_ids=("p1",),
+                expected_domain="mysql",
+            )
+        ],
+        top_k=4,
+    )
+
+    assert report.summary()["cross_domain_leakage"] == 0.5

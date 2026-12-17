@@ -28,7 +28,12 @@ class VectorRepository(Protocol):
     def iter_chunk_refs(self) -> Iterator[ChunkRef]:
         ...
 
-    def retrieve(self, query: str, top_k: int) -> list[RetrievedChunk]:
+    def retrieve(
+        self,
+        query: str,
+        top_k: int,
+        category: str | None = None,
+    ) -> list[RetrievedChunk]:
         ...
 
 
@@ -111,14 +116,25 @@ class InMemoryVectorRepository:
                 anchor=chunk.anchor,
                 published="true" if chunk.published else "false",
                 published_at=chunk.published_at,
+                category=chunk.category,
             )
 
-    def retrieve(self, query: str, top_k: int) -> list[RetrievedChunk]:
+    def retrieve(
+        self,
+        query: str,
+        top_k: int,
+        category: str | None = None,
+    ) -> list[RetrievedChunk]:
         if not self._chunks:
             return []
         query_vector = self.embeddings.embed([query])[0]
+        candidates = [
+            chunk
+            for chunk in self._chunks.values()
+            if not category or chunk.category == category
+        ]
         ranked = sorted(
-            self._chunks.values(),
+            candidates,
             key=lambda chunk: _cosine(query_vector, chunk.vector),
             reverse=True,
         )[: max(1, top_k)]
@@ -171,6 +187,7 @@ class RedisVectorRepository:
                     {"name": "doc_id", "type": "tag"},
                     {"name": "text", "type": "text"},
                     {"name": "post_id", "type": "tag"},
+                    {"name": "category", "type": "tag"},
                     {"name": "title", "type": "text"},
                     {"name": "section", "type": "tag"},
                     {"name": "anchor", "type": "tag"},
@@ -282,8 +299,10 @@ class RedisVectorRepository:
                         "anchor",
                         "published",
                         "published_at",
+                        "category",
                     ],
                 )
+                values = list(values) + [None] * (9 - len(values))
                 node_id = _as_text(values[0]) or key_text[len(prefix):]
                 yield ChunkRef(
                     node_id=node_id,
@@ -294,12 +313,28 @@ class RedisVectorRepository:
                     anchor=_as_text(values[5]) or None,
                     published=_as_text(values[6]),
                     published_at=_as_int(values[7]),
+                    category=_as_text(values[8]),
                 )
             if cursor == 0:
                 break
 
-    def retrieve(self, query: str, top_k: int) -> list[RetrievedChunk]:
-        retriever = self.index.as_retriever(similarity_top_k=max(1, top_k))
+    def retrieve(
+        self,
+        query: str,
+        top_k: int,
+        category: str | None = None,
+    ) -> list[RetrievedChunk]:
+        filters = None
+        if category:
+            from llama_index.core.vector_stores import MetadataFilter, MetadataFilters
+
+            filters = MetadataFilters(
+                filters=[MetadataFilter(key="category", value=category)]
+            )
+        retriever = self.index.as_retriever(
+            similarity_top_k=max(1, top_k),
+            filters=filters,
+        )
         nodes = retriever.retrieve(query)
         result = []
         for node in nodes:

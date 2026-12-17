@@ -351,3 +351,350 @@ def test_citation_snippet_is_normalized_and_bounded():
     assert citations[0].snippet
     assert len(citations[0].snippet) <= 300
     assert "\n" not in citations[0].snippet
+
+class _ScoredVectors:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.calls = []
+
+    def retrieve(self, query, top_k, category=None):
+        self.calls.append((query, top_k, category))
+        return list(self.chunks)[:top_k]
+
+
+def _scored_chunk(node_id="p1:0", post_id="p1", score=0.9, category="", title="T"):
+    return RetrievedChunk(
+        node_id=node_id,
+        doc_id=post_id,
+        text=f"content-{post_id}",
+        score=score,
+        post_id=post_id,
+        title=title,
+        url=f"/post.html?id={post_id}",
+        section="S",
+        anchor="s",
+        metadata={"category": category} if category else {},
+    )
+
+
+class _NoCallLLM(FakeLLM):
+    def __init__(self):
+        self.calls = []
+
+    def stream_complete(self, question, contexts, history=None):
+        self.calls.append("stream")
+        yield StreamDelta("content", "不应调用")
+
+    def complete(self, question, contexts, history=None):
+        self.calls.append("complete")
+        return "不应调用"
+
+
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        ("hello", "greeting"),
+        ("你好", "greeting"),
+        ("👋", "greeting"),
+        ("hello world", "greeting"),
+        ("hello world mysql", "rag"),
+        ("redis hello", "rag"),
+        ("AOF", "rag"),
+        ("今天北京天气怎么样？", "refuse"),
+        ("讲个笑话", "direct"),
+        ("解释一下什么是 HTTP", "direct"),
+        ("我上一句话是什么", "history"),
+    ],
+)
+def test_rule_route_greeting_boundary_and_domains(question, expected):
+    from app.graph.rag_graph import rule_route
+
+    route, _domain = rule_route(question)
+    assert route == expected
+
+
+def test_rule_route_domain_detection_uses_canonical_domains():
+    from app.graph.rag_graph import rule_route
+
+    assert rule_route("hello world mysql") == ("rag", "mysql")
+    assert rule_route("redis hello") == ("rag", "redis")
+    assert rule_route("AOF") == ("rag", "redis")
+    assert rule_route("LeetCode 两数之和") == ("rag", "leetcode")
+
+
+def test_greeting_skips_retrieval_and_uses_llm_without_contexts():
+    vectors = _ScoredVectors([_scored_chunk()])
+    llm = _HistoryQuestionLLM()
+    graph = RAGGraph(vectors, llm, top_k=4)
+
+    events = list(graph.stream_answer("hello"))
+    kinds = [event.kind for event in events]
+
+    assert vectors.calls == []
+    assert llm.contexts == []
+    assert "citation" not in kinds
+    assert "你上一句问的是" in "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )
+
+
+@pytest.mark.parametrize("question", ["hello", "你好", "👋", "hello world"])
+def test_greeting_trace_is_skipped_and_not_rag(question):
+    graph = build_graph()
+    trace = graph.retrieve_with_trace(question)
+
+    assert trace.skipped is True
+    assert trace.route == "greeting"
+    assert trace.contexts == []
+
+
+def test_route_refuse_returns_fixed_no_answer_without_llm_calls():
+    vectors = _ScoredVectors([_scored_chunk()])
+    llm = _NoCallLLM()
+    graph = RAGGraph(vectors, llm, top_k=4)
+
+    events = list(graph.stream_answer("今天北京天气怎么样？"))
+    tokens = "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )
+    state = graph.run("今天北京天气怎么样？")
+
+    assert vectors.calls == []
+    assert llm.calls == []
+    assert "没有足够的信息" in tokens
+    assert "citation" not in [event.kind for event in events]
+    assert state["no_answer"] is True
+    assert state["citations"] == []
+
+
+def test_retrieval_threshold_filters_low_score_and_returns_fixed_no_answer():
+    vectors = _ScoredVectors([_scored_chunk(score=0.4)])
+    llm = _NoCallLLM()
+    graph = RAGGraph(vectors, llm, top_k=4, retrieval_min_score=0.5)
+
+    trace = graph.retrieve_with_trace("这个博客用什么部署？")
+    events = list(graph.stream_answer("这个博客用什么部署？"))
+    state = graph.run("这个博客用什么部署？")
+
+    assert trace.contexts == []
+    assert trace.no_answer is True
+    assert llm.calls == []
+    assert "没有足够的信息" in "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )
+    assert "citation" not in [event.kind for event in events]
+    assert state["no_answer"] is True
+    assert state["citations"] == []
+
+
+def test_retrieval_threshold_keeps_high_score_context():
+    vectors = _ScoredVectors([_scored_chunk(score=0.8)])
+    llm = _HistoryQuestionLLM()
+    graph = RAGGraph(vectors, llm, top_k=4, retrieval_min_score=0.5)
+
+    events = list(graph.stream_answer("这个博客用什么部署？"))
+    tokens = "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )
+
+    assert llm.contexts
+    assert "你上一句问的是" in tokens
+    assert "citation" not in [event.kind for event in events]
+
+
+def test_category_filter_limits_retrieval_to_domain():
+    embeddings = FakeEmbeddingProvider(64)
+    vectors = InMemoryVectorRepository(embeddings)
+    mysql_text = "MySQL 事务隔离级别与 ACID"
+    redis_text = "Redis AOF 持久化与 RDB"
+    vectors.upsert([
+        ChunkRecord(
+            node_id="m:0",
+            doc_id="m",
+            text=mysql_text,
+            post_id="m",
+            title="MySQL",
+            url="/post.html?id=m",
+            section="事务",
+            updated_at="",
+            content_hash="hm",
+            vector=embeddings.embed([mysql_text])[0],
+            category="mysql",
+        ),
+        ChunkRecord(
+            node_id="r:0",
+            doc_id="r",
+            text=redis_text,
+            post_id="r",
+            title="Redis",
+            url="/post.html?id=r",
+            section="AOF",
+            updated_at="",
+            content_hash="hr",
+            vector=embeddings.embed([redis_text])[0],
+            category="redis",
+        ),
+    ])
+
+    trace = RAGGraph(
+        vectors,
+        FakeLLM(),
+        top_k=4,
+        category_filter_enabled=True,
+    ).retrieve_with_trace("MySQL 事务隔离级别")
+
+    assert trace.domain == "mysql"
+    assert trace.contexts
+    assert all(chunk.post_id == "m" for chunk in trace.contexts)
+    assert all(chunk.metadata.get("category") == "mysql" for chunk in trace.contexts)
+
+
+class _GraderLLM(FakeLLM):
+    def __init__(self, batches, history_answer=None):
+        self.batches = [list(batch) for batch in batches]
+        self.grade_calls = []
+        self.rewrite_calls = 0
+        self.stream_calls = []
+
+    def rewrite(self, question, history):
+        self.rewrite_calls += 1
+        return "rewritten"
+
+    def grade(self, question, contexts):
+        self.grade_calls.append([chunk.node_id for chunk in contexts])
+        index = min(len(self.grade_calls) - 1, len(self.batches) - 1)
+        return list(self.batches[index])
+
+    def stream_complete(self, question, contexts, history=None):
+        self.stream_calls.append(([chunk.node_id for chunk in contexts], history))
+        yield StreamDelta("content", "回答[1]")
+
+
+def test_grader_filters_out_irrelevant_context_before_generation_and_citation():
+    vectors = _ScoredVectors([
+        _scored_chunk("p1:0", "p1", 0.9),
+        _scored_chunk("p2:0", "p2", 0.8),
+    ])
+    llm = _GraderLLM([[True, False]])
+    graph = RAGGraph(vectors, llm, top_k=4, grader_enabled=True)
+
+    trace = graph.retrieve_with_trace("这个博客用什么部署？")
+    events = list(graph.stream_answer("这个博客用什么部署？"))
+    citations = [event.data for event in events if event.kind == "citation"]
+
+    assert [chunk.node_id for chunk in trace.contexts] == ["p1:0"]
+    assert trace.grader_verdict == "pass"
+    assert llm.stream_calls[0][0] == ["p1:0"]
+    assert [citation["postId"] for citation in citations] == ["p1"]
+
+
+def test_grader_all_false_rewrites_once_then_returns_fixed_no_answer():
+    vectors = _ScoredVectors([_scored_chunk()])
+    history = [HistoryTurn(role="user", content="Redis 持久化")]
+
+    stream_llm = _GraderLLM([[False], [False]])
+    stream_graph = RAGGraph(
+        vectors,
+        stream_llm,
+        top_k=4,
+        grader_enabled=True,
+        max_rewrite_retries=1,
+    )
+    events = list(stream_graph.stream_answer("这个博客用什么部署？", history))
+
+    run_llm = _GraderLLM([[False], [False]])
+    run_graph = RAGGraph(
+        vectors,
+        run_llm,
+        top_k=4,
+        grader_enabled=True,
+        max_rewrite_retries=1,
+    )
+    state = run_graph.run("这个博客用什么部署？", history)
+
+    assert stream_llm.grade_calls == [["p1:0"], ["p1:0"]]
+    assert stream_llm.rewrite_calls == 2
+    assert stream_llm.stream_calls == []
+    assert run_llm.grade_calls == [["p1:0"], ["p1:0"]]
+    assert run_llm.rewrite_calls == 2
+    assert run_llm.stream_calls == []
+    assert "没有足够的信息" in "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )
+    assert "citation" not in [event.kind for event in events]
+    assert state["no_answer"] is True
+    assert state["grader_verdict"] == "fail"
+    assert state["retry_count"] == 2
+    assert state["citations"] == []
+
+
+def test_grader_failure_keeps_threshold_approved_context():
+    class _ExplodingGrader(FakeLLM):
+        def grade(self, question, contexts):
+            raise RuntimeError("grader unavailable")
+
+    vectors = _ScoredVectors([_scored_chunk()])
+    llm = _ExplodingGrader()
+    graph = RAGGraph(vectors, llm, top_k=4, grader_enabled=True)
+
+    trace = graph.retrieve_with_trace("这个博客用什么部署？")
+
+    assert trace.contexts
+    assert trace.no_answer is False
+    assert trace.grader_verdict == "skipped"
+
+
+def test_llm_classify_fallback_runs_for_ambiguous_route():
+    class _ClassifyLLM(_HistoryQuestionLLM):
+        def classify(self, question):
+            return ("direct", "other")
+
+    vectors = _ScoredVectors([_scored_chunk()])
+    llm = _ClassifyLLM()
+    graph = RAGGraph(vectors, llm, top_k=4)
+    trace = graph.retrieve_with_trace("Rust 所有权")
+
+    assert trace.route == "direct"
+    assert trace.domain == "other"
+    assert trace.skipped is True
+    assert vectors.calls == []
+
+
+def test_short_query_preprocessor_changes_query_only_when_enabled():
+    vectors = _ScoredVectors([_scored_chunk()])
+    enabled = RAGGraph(
+        vectors,
+        _NoCallLLM(),
+        top_k=4,
+        short_query_rewrite_enabled=True,
+    )
+    disabled = RAGGraph(vectors, _NoCallLLM(), top_k=4)
+
+    enabled_trace = enabled.retrieve_with_trace("AOF")
+    disabled_trace = disabled.retrieve_with_trace("AOF")
+
+    assert enabled_trace.search_query.startswith("用户搜索关键词：AOF")
+    assert disabled_trace.search_query == "AOF"
+    assert enabled_trace.route == "rag"
+    assert enabled_trace.domain == "redis"
+
+
+def test_threshold_no_context_does_not_retry_even_with_history():
+    vectors = _ScoredVectors([_scored_chunk(score=0.4)])
+    llm = _GraderLLM([[True]])
+    graph = RAGGraph(
+        vectors,
+        llm,
+        top_k=4,
+        retrieval_min_score=0.5,
+        grader_enabled=True,
+    )
+    history = [HistoryTurn(role="user", content="Redis 持久化")]
+
+    state = graph.run("这个博客用什么部署？", history)
+
+    assert llm.rewrite_calls == 1
+    assert llm.grade_calls == []
+    assert llm.stream_calls == []
+    assert state["no_answer"] is True
+    assert state["retry_count"] == 0

@@ -39,3 +39,9 @@ def test_metadata_omits_unknown_published_at() -> None:
     chunk = _chunk(None)
     chunk.published_at = None
     assert "published_at" not in chunk.to_metadata()
+
+def test_metadata_omits_empty_category_and_keeps_present_category() -> None:
+    assert "category" not in _chunk(None).to_metadata()
+    chunk = _chunk(None)
+    chunk.category = "redis"
+    assert chunk.to_metadata()["category"] == "redis"

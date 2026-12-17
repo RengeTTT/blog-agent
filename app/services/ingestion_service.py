@@ -20,12 +20,22 @@ class IngestionStats:
     chunks: int = 0
 
 
+def normalize_category(value: object) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in ("mysql", "redis", "leetcode"):
+        return raw
+    if raw in ("力扣", "力扣hot100", "leetcode hot 100"):
+        return "leetcode"
+    return "other"
+
+
 def _content_hash(post: dict) -> str:
     material = "\n".join(
         [
             str(post.get("title") or ""),
             str(post.get("updatedAt") or post.get("createdAt") or ""),
             str(post.get("content") or ""),
+            normalize_category(post.get("category")),
         ]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -98,6 +108,7 @@ class IngestionService:
             title = str(post.get("title") or "未命名文章")
             url = f"/post.html?id={post_id}"
             published_at = _published_at(post)
+            category = normalize_category(post.get("category"))
             records = [
                 ChunkRecord(
                     node_id=f"{post_id}:{chunk.index}",
@@ -113,6 +124,7 @@ class IngestionService:
                     anchor=chunk.anchor,
                     published=True,
                     published_at=published_at,
+                    category=category,
                 )
                 for chunk, vector in zip(chunks, vectors)
             ]

@@ -10,6 +10,10 @@ from fastapi.testclient import TestClient
 os.environ["VECTOR_BACKEND"] = "memory"
 os.environ["LLM_PROVIDER"] = "fake"
 os.environ["EMBEDDING_PROVIDER"] = "fake"
+# Local stub servers bind to 127.0.0.1; keep Windows/system proxy settings from
+# intercepting loopback HTTP in tests.
+os.environ["NO_PROXY"] = "127.0.0.1,localhost,::1"
+os.environ["no_proxy"] = "127.0.0.1,localhost,::1"
 
 from app.clients.embeddings import FakeEmbeddingProvider  # noqa: E402
 from app.clients.llm import FakeLLM  # noqa: E402

@@ -108,8 +108,8 @@ class _FakeRedis:
 
     def hmget(self, key, fields):
         if key == "rag:chunk:p1:0":
-            return ["p1:0", "None", "p1", "h1", "S1", None, "true", "1700000000"]
-        return [None, None, "p2", "h2", "", None, "", None]
+            return ["p1:0", "None", "p1", "h1", "S1", None, "true", "1700000000", "redis"]
+        return [None, None, "p2", "h2", "", None, "", None, ""]
 
 
 def test_redis_chunk_refs_are_read_without_text():
@@ -127,10 +127,12 @@ def test_redis_chunk_refs_are_read_without_text():
     assert refs[0].anchor is None
     assert refs[0].published == "true"
     assert refs[0].published_at == 1700000000
+    assert refs[0].category == "redis"
     assert refs[1].node_id == "missing-id"
     assert refs[1].post_id == "p2"
     assert refs[1].content_hash == "h2"
     assert refs[1].published_at is None
+    assert refs[1].category == ""
 
 def test_new_index_uses_separate_key_prefix():
     assert _index_prefix("blog_rag") == "rag:chunk"
