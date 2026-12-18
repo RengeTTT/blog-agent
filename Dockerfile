@@ -7,7 +7,7 @@ COPY requirements.txt requirements-prod.txt ./
 RUN pip install uv -i http://mirrors.tencentyun.com/pypi/simple \
         --trusted-host mirrors.tencentyun.com \
     && uv pip install --system --no-cache \
-        --target=/install \
+        --prefix=/install \
         -r requirements.txt -r requirements-prod.txt
 
 FROM python:3.12-slim
