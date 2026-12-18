@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 60.0
     llm_stream_include_usage: bool = True
     rewrite_enabled: bool = True
+    # Optional dedicated router model; empty values reuse LLM_* settings.
+    router_model: str = ""
+    router_base_url: str = ""
+    router_api_key: str = ""
+    router_timeout_seconds: float | None = None
 
     internal_token: str = Field(default="dev-internal-token", alias="X_INTERNAL_TOKEN")
     max_message_chars: int = 500

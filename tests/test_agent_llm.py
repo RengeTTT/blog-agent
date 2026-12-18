@@ -53,6 +53,10 @@ def _settings() -> Settings:
         llm_api_key="sk-test",
         llm_model="test-model",
         llm_timeout_seconds=60,
+        router_model="",
+        router_base_url="",
+        router_api_key="",
+        router_timeout_seconds=None,
     )
 
 
@@ -129,3 +133,23 @@ def test_fake_agent_model_and_builder():
         [],
     )
     assert direct.tool_calls == []
+
+
+def test_router_model_settings_override_llm_settings(fake_chat):
+    settings = Settings(
+        llm_provider="openai",
+        llm_base_url="http://llm/v1",
+        llm_api_key="sk-llm",
+        llm_model="gen-model",
+        router_base_url="http://router/v1",
+        router_api_key="sk-router",
+        router_model="router-model",
+        router_timeout_seconds=20,
+    )
+    LangChainAgentModel(settings)
+    fake = fake_chat.instances[0]
+
+    assert fake.kwargs["base_url"] == "http://router/v1"
+    assert fake.kwargs["api_key"] == "sk-router"
+    assert fake.kwargs["model"] == "router-model"
+    assert fake.kwargs["timeout"] == 20

@@ -44,6 +44,7 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 | `LLM_BASE_URL` | 是（真实 LLM） | LLM（生成）OpenAI-compatible base URL；代码会自动追加 `/chat/completions` |
 | `LLM_API_KEY` | 是（真实 LLM） | LLM（生成）密钥；不进 Git/日志 |
 | `LLM_MODEL` | 是（真实 LLM） | 生成模型；Router/Grader/Rewrite 通过 LangChain `ChatOpenAI` 复用该 OpenAI-compatible 配置，模型需支持 tool calling / function calling |
+| `ROUTER_MODEL` / `ROUTER_BASE_URL` / `ROUTER_API_KEY` / `ROUTER_TIMEOUT_SECONDS` | 否 | 可选：为 LangGraph Router/Grader/Rewrite 单独配置模型与超时；留空复用 `LLM_*`，可把路由切到更快且支持 tool calling 的模型以降低首 token 延迟 |
 | `LLM_STREAM_INCLUDE_USAGE` | 否 | 默认 `true`：流式请求 `stream_options.include_usage`；网关不支持时设 `false`，回答仍流式但不发 usage |
 | `REWRITE_ENABLED` | 否 | 默认 `true`：有 BFF 注入的 history 时，用 LLM 生成独立检索 query；失败/关闭时回退原问题 |
 | `RETRIEVAL_MIN_SCORE` | 否 | 默认未配置（关闭）：仅对 `route=rag` 生效的余弦相似度下限；建议先用 `--scan-thresholds` 在 T0 上确认（候选约 `0.50`） |

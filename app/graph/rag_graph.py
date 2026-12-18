@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from app.clients.agent_llm import AgentModel, FakeAgentModel
 from app.clients.llm import LLMProvider
+from app.repositories.blog_repository import BlogRepository
 from app.repositories.vector_repository import VectorRepository
 from app.schemas.chat import Citation, HistoryTurn
 from app.schemas.documents import RetrievedChunk
@@ -80,15 +81,18 @@ _VALID_ROUTES = {"rag", "direct", "greeting", "history", "refuse", "clarify"}
 _CANONICAL_DOMAINS = {"mysql", "redis", "leetcode"}
 _VALID_DOMAINS = {"mysql", "redis", "leetcode", "other", "unknown"}
 _RETRIEVE_TOOL_NAME = "retrieve_blog_posts"
+_LIST_TOOL_NAME = "list_blog_posts"
 _DECLINE_TOOL_NAME = "decline_question"
+_RETRIEVAL_TOOL_NAMES = {_RETRIEVE_TOOL_NAME, _LIST_TOOL_NAME}
 
 _ROUTER_SYSTEM_PROMPT = (
     "你是 RengeTTT 博客的 Agentic RAG 路由器。请根据用户最新问题和对话历史判断意图，"
     "并决定是否调用检索工具。\n"
     "- 当用户询问博客文章里的具体事实、内容、观点、代码或作者经历时，调用 "
     "retrieve_blog_posts，并提供独立的检索 query 和领域 domain（mysql/redis/leetcode/other/unknown）。\n"
-    "  例如“这个博客主要写什么？”、“我这个网站有什么文章？”、“Redis 怎么持久化？”、"
-    "“AOF 是什么？”都必须调用 retrieve_blog_posts，不要凭记忆直接回答。\n"
+    "  例如“Redis 怎么持久化？”、“AOF 是什么？”必须调用 retrieve_blog_posts，不要凭记忆直接回答。\n"
+    "- 当用户询问博客整体写什么、网站有哪些文章、文章列表/目录时，调用 list_blog_posts，"
+    "不要凭记忆直接回答。例如“这个博客主要写什么？”、“我这个网站有什么文章？”必须调用 list_blog_posts。\n"
     "- 问候、感谢、身份/模型/能力、引用方式、通用知识、技术、写作、闲聊，或询问对话历史时，"
     "不要调用任何工具，直接回答即可；即使问题里出现“文章/博客/引用”等词，只要是询问助手能力或"
     "操作方式，也不要调用检索工具。\n"
@@ -269,6 +273,7 @@ class RAGState(TypedDict, total=False):
     grader_verdict: str
     no_answer: bool
     retry_count: int
+    direct_answer: str
     answer: str
     citations: list[Citation]
 
@@ -278,6 +283,15 @@ class RetrieveToolInput(BaseModel):
     domain: Literal["mysql", "redis", "leetcode", "other", "unknown"] = Field(
         default="unknown",
         description="问题所属技术领域；不确定时使用 unknown。",
+    )
+
+
+class ListPostsToolInput(BaseModel):
+    limit: int = Field(
+        default=20,
+        ge=1,
+        le=50,
+        description="最多返回的文章数量。",
     )
 
 
@@ -302,9 +316,11 @@ class RAGGraph:
         short_query_rewrite_enabled: bool = False,
         max_rewrite_retries: int = 1,
         agent_model: AgentModel | None = None,
+        blog_repository: BlogRepository | None = None,
     ) -> None:
         self.vectors = vectors
         self.llm = llm
+        self.blog_repository = blog_repository
         self.top_k = max(1, min(top_k, max_context_chunks))
         self.rewrite_enabled = rewrite_enabled
         self.retrieval_min_score = retrieval_min_score
@@ -314,8 +330,13 @@ class RAGGraph:
         self.max_rewrite_retries = max(0, int(max_rewrite_retries))
         self.agent_model: AgentModel = agent_model or FakeAgentModel(llm)
         self.retriever_tool = self._build_retriever_tool()
+        self.list_tool = self._build_list_tool()
         self.decline_tool = self._build_decline_tool()
-        self.tools: list[BaseTool] = [self.retriever_tool, self.decline_tool]
+        self.tools: list[BaseTool] = [
+            self.retriever_tool,
+            self.list_tool,
+            self.decline_tool,
+        ]
         self._retrieve_node = ToolNode(self.tools, name="retrieve")
         self.prepare_graph = self._build_prepare_graph()
         self.graph = self._build_graph()
@@ -371,6 +392,54 @@ class RAGGraph:
                 "输入独立检索 query 和可选技术领域 domain。"
             ),
             args_schema=RetrieveToolInput,
+        )
+
+    def _build_list_tool(self) -> BaseTool:
+        def list_blog_posts(limit: int = 20) -> str:
+            if self.blog_repository is None:
+                return "[]"
+            capped = max(1, min(int(limit), 50))
+            payload = []
+            try:
+                for post in self.blog_repository.iter_published_posts():
+                    post_id = str(post.get("id") or "")
+                    if not post_id:
+                        continue
+                    title = str(post.get("title") or "未命名文章")
+                    content = str(post.get("content") or "")
+                    excerpt = " ".join(content.split())[:300]
+                    category = str(post.get("category") or "")
+                    metadata = {"category": category} if category else {}
+                    payload.append(
+                        {
+                            "node_id": f"list:{post_id}",
+                            "doc_id": post_id,
+                            "text": excerpt,
+                            "score": 1.0,
+                            "post_id": post_id,
+                            "title": title,
+                            "url": f"/post.html?id={post_id}",
+                            "section": "",
+                            "anchor": None,
+                            "metadata": metadata,
+                        }
+                    )
+                    if len(payload) >= capped:
+                        break
+            except Exception as exc:
+                logger.info("blog list tool unavailable error=%s", type(exc).__name__)
+                payload = []
+            return json.dumps(payload, ensure_ascii=False)
+
+        return StructuredTool.from_function(
+            func=list_blog_posts,
+            name=_LIST_TOOL_NAME,
+            description=(
+                "列出 RengeTTT 博客已发布文章（标题、分类、摘要、URL）。"
+                "当用户询问博客主要写什么、网站有哪些文章、文章列表或目录时调用；"
+                "不要用向量检索去猜宽泛的文章列表问题。"
+            ),
+            args_schema=ListPostsToolInput,
         )
 
     def _build_decline_tool(self) -> BaseTool:
@@ -488,6 +557,7 @@ class RAGGraph:
             messages = self._build_initial_messages(question, history)
 
         router_fallback = False
+        direct_answer = ""
         try:
             ai = self.agent_model.decide(messages, self.tools)
             if not isinstance(ai, AIMessage):
@@ -503,10 +573,15 @@ class RAGGraph:
                 (call for call in tool_calls if call.get("name") == _RETRIEVE_TOOL_NAME),
                 None,
             )
+            list_call = next(
+                (call for call in tool_calls if call.get("name") == _LIST_TOOL_NAME),
+                None,
+            )
             decline_call = next(
                 (call for call in tool_calls if call.get("name") == _DECLINE_TOOL_NAME),
                 None,
             )
+            direct_answer = ""
             if retrieve_call:
                 args = retrieve_call.get("args") or {}
                 query = str(args.get("query") or question).strip() or question
@@ -520,6 +595,10 @@ class RAGGraph:
                 else:
                     search_query = query
                 route = "rag"
+            elif list_call:
+                route = "rag"
+                domain = "unknown"
+                search_query = question
             elif decline_call:
                 route = "refuse"
                 domain = "unknown"
@@ -531,6 +610,7 @@ class RAGGraph:
                     or "unknown"
                 )
                 search_query = question
+                direct_answer = str(ai.content or "").strip()
 
         return {
             "original_query": question,
@@ -544,6 +624,7 @@ class RAGGraph:
             "grader_verdict": "skipped",
             "no_answer": route == "refuse",
             "retry_count": existing_retry,
+            "direct_answer": direct_answer,
             "messages": [ai],
         }
 
@@ -553,7 +634,7 @@ class RAGGraph:
             if messages:
                 last = messages[-1]
                 if isinstance(last, AIMessage) and any(
-                    call.get("name") == _RETRIEVE_TOOL_NAME
+                    call.get("name") in _RETRIEVAL_TOOL_NAMES
                     for call in (last.tool_calls or [])
                 ):
                     return "retrieve"
@@ -580,7 +661,7 @@ class RAGGraph:
         for message in reversed(messages):
             if not isinstance(message, ToolMessage):
                 continue
-            if getattr(message, "name", None) not in (None, _RETRIEVE_TOOL_NAME):
+            if getattr(message, "name", None) not in (None, *_RETRIEVAL_TOOL_NAMES):
                 continue
             try:
                 payload = json.loads(str(message.content or "[]"))
@@ -684,6 +765,8 @@ class RAGGraph:
         route = state.get("route") or "rag"
         if route == "refuse" or state.get("no_answer"):
             return {"answer": self._no_answer_text(), "citations": []}
+        if route == "direct" and state.get("direct_answer"):
+            return {"answer": str(state.get("direct_answer") or ""), "citations": []}
         contexts = list(state.get("contexts") or [])
         question = state.get("question") or ""
         # Direct/greeting/history branches reach generation without contexts;
@@ -877,6 +960,12 @@ class RAGGraph:
             fixed = self._no_answer_text()
             for start in range(0, len(fixed), 8):
                 yield GraphEvent("token", {"text": fixed[start:start + 8]})
+            return
+
+        if route == "direct" and state.get("direct_answer"):
+            direct = _clean_markers(str(state.get("direct_answer") or "").strip(), 0)
+            for start in range(0, len(direct), 8):
+                yield GraphEvent("token", {"text": direct[start:start + 8]})
             return
 
         marker_filter = _CitationMarkerFilter(len(contexts))

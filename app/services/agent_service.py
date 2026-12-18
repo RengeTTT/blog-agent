@@ -8,6 +8,7 @@ from app.clients.agent_llm import AgentModel, build_agent_model
 from app.clients.llm import LLMProvider
 from app.core.config import Settings
 from app.graph.rag_graph import RAGGraph
+from app.repositories.blog_repository import BlogRepository
 from app.repositories.vector_repository import VectorRepository
 from app.schemas.chat import HistoryTurn
 from app.utils.sse import sse
@@ -26,6 +27,11 @@ class AgentService:
         self.settings = settings
         self.vectors = vectors
         self.llm = llm
+        self.blog = BlogRepository(
+            settings.blog_api_base,
+            timeout=settings.blog_timeout_seconds,
+            page_size=settings.blog_page_size,
+        )
         self.agent_model = agent_model or build_agent_model(settings, llm)
         self.graph = RAGGraph(
             vectors=vectors,
@@ -39,6 +45,7 @@ class AgentService:
             short_query_rewrite_enabled=settings.short_query_rewrite_enabled,
             max_rewrite_retries=settings.max_rewrite_retries,
             agent_model=self.agent_model,
+            blog_repository=self.blog,
         )
 
     def ready(self) -> bool:

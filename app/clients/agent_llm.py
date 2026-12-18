@@ -178,17 +178,23 @@ class LangChainAgentModel:
         from langchain_openai import ChatOpenAI
 
         self.settings = settings
+        self._api_key = settings.router_api_key or settings.llm_api_key
+        timeout = (
+            settings.router_timeout_seconds
+            if settings.router_timeout_seconds is not None
+            else settings.llm_timeout_seconds
+        )
         self._model = ChatOpenAI(
-            base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key or "missing",
-            model=settings.llm_model,
+            base_url=settings.router_base_url or settings.llm_base_url,
+            api_key=self._api_key or "missing",
+            model=settings.router_model or settings.llm_model,
             temperature=0,
-            timeout=min(float(settings.llm_timeout_seconds), 30.0),
+            timeout=min(float(timeout), 30.0),
             max_retries=0,
         )
 
     def ready(self) -> bool:
-        return bool(self.settings.llm_api_key)
+        return bool(self._api_key)
 
     def decide(self, messages: list[BaseMessage], tools: list[BaseTool]) -> AIMessage:
         bound = self._model.bind_tools(tools, tool_choice="auto")

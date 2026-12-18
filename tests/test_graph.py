@@ -3,6 +3,7 @@ import logging
 
 import pytest
 
+from app.clients.agent_llm import FakeAgentModel
 from app.clients.embeddings import FakeEmbeddingProvider
 from app.clients.llm import FakeLLM, StreamDelta
 from app.graph.rag_graph import RAGGraph, is_history_question
@@ -767,3 +768,90 @@ def test_fallback_router_sets_fallback_flag():
     assert trace.router_fallback is True
     assert trace.route == "rag"
     assert trace.domain == "redis"
+
+
+class _ListRouter(FakeAgentModel):
+    def decide(self, messages, tools):
+        from langchain_core.messages import AIMessage
+
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "list_blog_posts",
+                    "args": {"limit": 5},
+                    "id": "call-list",
+                    "type": "tool_call",
+                }
+            ],
+        )
+
+
+class _FakeBlog:
+    def iter_published_posts(self):
+        yield {
+            "id": "p1",
+            "title": "Redis 学习笔记",
+            "category": "Redis",
+            "content": "Redis 持久化与缓存学习笔记",
+        }
+        yield {
+            "id": "p2",
+            "title": "MySQL 学习笔记",
+            "category": "MySQL",
+            "content": "MySQL 事务与索引学习笔记",
+        }
+
+
+def test_list_blog_posts_tool_feeds_contexts_and_citations():
+    vectors = _ScoredVectors([])
+    llm = _StreamingLLM()
+    graph = RAGGraph(
+        vectors,
+        llm,
+        top_k=4,
+        agent_model=_ListRouter(llm),
+        blog_repository=_FakeBlog(),
+    )
+
+    trace = graph.retrieve_with_trace("这个博客主要写什么？")
+    events = list(graph.stream_answer("这个博客主要写什么？"))
+    citations = [event.data for event in events if event.kind == "citation"]
+
+    assert trace.route == "rag"
+    assert trace.no_answer is False
+    assert [chunk.title for chunk in trace.contexts] == [
+        "Redis 学习笔记",
+        "MySQL 学习笔记",
+    ]
+    assert vectors.calls == []
+    assert [citation["postId"] for citation in citations] == ["p1"]
+
+
+class _DirectAnswerRouter(FakeAgentModel):
+    def decide(self, messages, tools):
+        from langchain_core.messages import AIMessage
+
+        return AIMessage(content="你好，我是 RengeTTT 的助手。")
+
+
+def test_direct_router_content_is_reused_without_second_generation_call():
+    llm = _NoCallLLM()
+    vectors = _ScoredVectors([])
+    graph = RAGGraph(
+        vectors,
+        llm,
+        top_k=4,
+        agent_model=_DirectAnswerRouter(llm),
+    )
+
+    events = list(graph.stream_answer("你好"))
+    tokens = "".join(
+        event.data["text"] for event in events if event.kind == "token"
+    )
+    state = graph.run("你好")
+
+    assert tokens == "你好，我是 RengeTTT 的助手。"
+    assert llm.calls == []
+    assert state["answer"] == "你好，我是 RengeTTT 的助手。"
+    assert "citation" not in [event.kind for event in events]

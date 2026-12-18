@@ -95,8 +95,8 @@ SHORT_QUERY_REWRITE_ENABLED=false
 MAX_REWRITE_RETRIES=1
 ```
 
-- 路由使用 LangGraph 官方 Agentic RAG：`ChatOpenAI.bind_tools` 判断是否调用 `retrieve_blog_posts`（或 `decline_question`），`ToolNode` 执行检索，无 tool call 走 direct 分支直接回答；`hello`/`你好`/emoji/`hello world`/能力引用类元问题不检索；`hello world mysql`、`redis hello`、`AOF` 走 `rag`。
-- Router/Grader/Rewrite 复用 `LLM_*` 配置，要求模型支持 tool calling / function calling；`rule_route` 仅作为 LLM 不可用或输出非法时的兜底。
+- 路由使用 LangGraph 官方 Agentic RAG：`ChatOpenAI.bind_tools` 判断是否调用 `retrieve_blog_posts`、`list_blog_posts`（宽泛/文章列表问题）或 `decline_question`，`ToolNode` 执行工具，无 tool call 走 direct 分支并优先复用 Router 返回的直接回答；`hello`/`你好`/emoji/`hello world`/能力引用类元问题不检索；`hello world mysql`、`redis hello`、`AOF` 走 `rag`。
+- Router/Grader/Rewrite 复用 `LLM_*` 配置，也可用 `ROUTER_MODEL`/`ROUTER_BASE_URL`/`ROUTER_API_KEY`/`ROUTER_TIMEOUT_SECONDS` 单独配置更快、支持 tool calling 的模型；模型需支持 tool calling / function calling；`rule_route` 仅作为 LLM 不可用或输出非法时的兜底。
 - `RETRIEVAL_MIN_SCORE` 只对 `rag` 生效；无有效上下文时固定无答案且不调用生成 LLM。
 - `GRADER_ENABLED=true` 时只把相关 contexts 交给生成；全部不相关时按 `MAX_REWRITE_RETRIES` 重试 rewrite；解析失败回退阈值上下文。
 - `CATEGORY_FILTER_ENABLED=true` 需要含 `category TAG` 的新索引 `blog_rag_v4`；Domain 为 `unknown/other` 时全局检索 + 阈值。
@@ -179,7 +179,7 @@ cd F:\AI-Tools\test\proj2\blog-agent
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-当前结果：**133 passed**（LangGraph 官方 Agentic RAG 路由重构）。  
+当前结果：**136 passed**（LangGraph 官方 Agentic RAG 路由重构）。  
 测试覆盖：切块（fence/heading/锚点/heading-only）、published 过滤、增量/全量入库、category 规范化/重建、stale 删除、LangGraph `StateGraph`/`ToolNode`/`bind_tools` 路由、direct/refuse/rag 分支、Grader + rewrite retry、阈值与 category 过滤、short-query 开关、引用/通用问题/流式回退、短期 history 与 query rewrite、历史问题正反例、route/domain/阈值评估、检索 trace/结构化日志脱敏、golden 指标、索引体检、新旧索引前缀隔离、citation section/snippet/越界 marker、Redis `ref_doc_id` 删除回归、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
 
 0.5.x 待补验证：真实 Redis `FT._LIST`/`blog_rag_v4` 全量重建、服务器端 anchor/category 与前端 heading id 对比、真实 embedding/LLM 的 Router/Grader/阈值扫描与 citation precision/recall。
