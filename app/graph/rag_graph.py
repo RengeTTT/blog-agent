@@ -773,6 +773,26 @@ class RAGGraph:
         # the system prompt allows normal chat and history-only answers.
         return {"answer": self.llm.complete(question, contexts, state.get("history"))}
 
+    def _build_citation(self, context: RetrievedChunk) -> Citation:
+        return Citation(
+            postId=context.post_id,
+            title=context.title,
+            url=context.url,
+            section=context.section or None,
+            anchor=context.anchor,
+            snippet=_snippet(context.text),
+        )
+
+    def _context_citations(self, contexts: list[RetrievedChunk]) -> list[Citation]:
+        cited: list[Citation] = []
+        seen: set[str] = set()
+        for context in contexts:
+            if not context.post_id or context.post_id in seen:
+                continue
+            seen.add(context.post_id)
+            cited.append(self._build_citation(context))
+        return cited
+
     def _validate_citations(self, state: RAGState) -> dict:
         contexts = state.get("contexts") or []
         answer = state.get("answer") or ""
@@ -786,16 +806,17 @@ class RAGGraph:
             if context.post_id in seen:
                 continue
             seen.add(context.post_id)
-            cited.append(
-                Citation(
-                    postId=context.post_id,
-                    title=context.title,
-                    url=context.url,
-                    section=context.section or None,
-                    anchor=context.anchor,
-                    snippet=_snippet(context.text),
-                )
-            )
+            cited.append(self._build_citation(context))
+        # Some models paraphrase the retrieved context without emitting [n].
+        # Keep RAG citations grounded in the actual filtered contexts instead
+        # of returning an answer with zero visible sources.
+        if (
+            not cited
+            and state.get("route") == "rag"
+            and contexts
+            and str(answer).strip()
+        ):
+            cited = self._context_citations(contexts)
         return {"citations": cited}
 
     def _guardrail(self, state: RAGState) -> dict:
@@ -923,8 +944,13 @@ class RAGGraph:
             trace.router_fallback,
         )
 
-    def citations_for(self, answer: str, contexts: list[RetrievedChunk]) -> list[Citation]:
-        state: RAGState = {"answer": answer, "contexts": contexts}
+    def citations_for(
+        self,
+        answer: str,
+        contexts: list[RetrievedChunk],
+        route: str = "",
+    ) -> list[Citation]:
+        state: RAGState = {"answer": answer, "contexts": contexts, "route": route}
         state.update(self._validate_citations(state))
         return state.get("citations") or []
 
@@ -1015,7 +1041,7 @@ class RAGGraph:
 
         # Keep SPEC F-09 order: validate before guardrail. The guardrail only
         # replaces an empty answer, so non-empty answers keep their citations.
-        citations = self.citations_for(answer, contexts)
+        citations = self.citations_for(answer, contexts, route=route)
         final_answer = self.finalize_answer(answer, contexts)
 
         if used_fallback and final_answer:

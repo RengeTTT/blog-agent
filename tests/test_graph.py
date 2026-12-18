@@ -501,7 +501,9 @@ def test_retrieval_threshold_keeps_high_score_context():
 
     assert llm.contexts
     assert "你上一句问的是" in tokens
-    assert "citation" not in [event.kind for event in events]
+    citations = [event.data for event in events if event.kind == "citation"]
+    assert len(citations) == 1
+    assert citations[0]["postId"] == "p1"
 
 
 def test_category_filter_limits_retrieval_to_domain():
