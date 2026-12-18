@@ -1,10 +1,14 @@
 FROM python:3.12-slim AS build
 WORKDIR /app
 ENV PIP_NO_CACHE_DIR=1
+ENV UV_INDEX_URL=http://mirrors.tencentyun.com/pypi/simple
 COPY requirements.txt requirements-prod.txt ./
-RUN pip config list && pip config debug
-RUN pip install uv && \
-    UV_INDEX_URL=http://mirrors.tencentyun.com/pypi/simple uv pip install --system --no-cache -r requirements.txt -r requirements-prod.txt
+
+RUN pip install uv -i http://mirrors.tencentyun.com/pypi/simple \
+        --trusted-host mirrors.tencentyun.com \
+    && uv pip install --system --no-cache \
+        --target=/install \
+        -r requirements.txt -r requirements-prod.txt
 
 FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1
