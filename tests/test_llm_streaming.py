@@ -109,3 +109,21 @@ def test_streaming_includes_history_messages(llm_stub) -> None:
     assert messages[1]["content"] == "上一个问题"
     assert messages[2]["content"] == "上一个回答"
     assert messages[-1]["content"].startswith("问题：新问题")
+
+
+def test_messages_require_citation_markers_when_contexts_exist():
+    llm = OpenAICompatibleLLM("http://127.0.0.1:1/v1", "sk-test", "test-model")
+    context = RetrievedChunk(
+        node_id="p:0",
+        doc_id="p",
+        text="Redis 持久化包括 RDB 和 AOF",
+        score=0.9,
+        post_id="p",
+        title="Redis",
+        url="/post.html?id=p",
+    )
+
+    messages = llm._messages("Redis 怎么持久化？", [context])
+
+    assert "[n]" in messages[0]["content"]
+    assert "[1]" in messages[-1]["content"]
