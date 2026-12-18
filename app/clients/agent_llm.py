@@ -183,7 +183,7 @@ class LangChainAgentModel:
             api_key=settings.llm_api_key or "missing",
             model=settings.llm_model,
             temperature=0,
-            timeout=min(float(settings.llm_timeout_seconds), 12.0),
+            timeout=min(float(settings.llm_timeout_seconds), 30.0),
             max_retries=0,
         )
 
@@ -191,7 +191,7 @@ class LangChainAgentModel:
         return bool(self.settings.llm_api_key)
 
     def decide(self, messages: list[BaseMessage], tools: list[BaseTool]) -> AIMessage:
-        bound = self._model.bind_tools(tools)
+        bound = self._model.bind_tools(tools, tool_choice="auto")
         response = bound.invoke(messages)
         if isinstance(response, AIMessage):
             return response

@@ -25,8 +25,9 @@ class _FakeChatOpenAI:
         self.response = AIMessage(content="")
         self.__class__.instances.append(self)
 
-    def bind_tools(self, tools):
+    def bind_tools(self, tools, **kwargs):
         self.tools = list(tools)
+        self.tool_choice = kwargs.get("tool_choice")
         return self
 
     def with_structured_output(self, schema):
