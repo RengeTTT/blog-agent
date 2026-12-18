@@ -3,7 +3,8 @@ WORKDIR /app
 ENV PIP_NO_CACHE_DIR=1
 COPY requirements.txt requirements-prod.txt ./
 RUN pip config list && pip config debug
-RUN pip install --upgrade pip && pip install --prefix=/install -r requirements.txt -r requirements-prod.txt
+RUN pip install uv && \
+    UV_INDEX_URL=http://mirrors.tencentyun.com/pypi/simple uv pip install --system --no-cache -r requirements.txt -r requirements-prod.txt
 
 FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1
