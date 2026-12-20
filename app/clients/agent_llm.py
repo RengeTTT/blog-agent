@@ -96,7 +96,7 @@ class FakeAgentModel:
             else:
                 route = str(classified or "").strip().lower()
         else:
-            from app.graph.rag_graph import rule_route
+            from app.graph.rag_run.rules import rule_route
 
             route, fallback_domain = rule_route(question)
             domain = _normalize_domain(fallback_domain)
@@ -192,12 +192,20 @@ class LangChainAgentModel:
             timeout=min(float(timeout), 30.0),
             max_retries=0,
         )
+        self._bound_tools: dict[tuple, Any] = {}
+        self._grader: Any = None
 
     def ready(self) -> bool:
         return bool(self._api_key)
 
     def decide(self, messages: list[BaseMessage], tools: list[BaseTool]) -> AIMessage:
-        bound = self._model.bind_tools(tools, tool_choice="auto")
+        cache_key = tuple(
+            (getattr(tool, "name", None), id(tool)) for tool in tools
+        )
+        bound = self._bound_tools.get(cache_key)
+        if bound is None:
+            bound = self._model.bind_tools(tools, tool_choice="auto")
+            self._bound_tools[cache_key] = bound
         response = bound.invoke(messages)
         if isinstance(response, AIMessage):
             return response
@@ -220,7 +228,9 @@ class LangChainAgentModel:
             blocks.append(
                 f"[{index}] title={item.title}; section={item.section}; text={text}"
             )
-        grader = self._model.with_structured_output(GradeBatch)
+        if self._grader is None:
+            self._grader = self._model.with_structured_output(GradeBatch)
+        grader = self._grader
         messages = [
             SystemMessage(
                 content=(

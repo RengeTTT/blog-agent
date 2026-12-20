@@ -21,16 +21,20 @@ class _FakeChatOpenAI:
         self.kwargs = kwargs
         self.tools = []
         self.schema = None
+        self.bind_calls = 0
+        self.structured_calls = 0
         self.invoked = []
         self.response = AIMessage(content="")
         self.__class__.instances.append(self)
 
     def bind_tools(self, tools, **kwargs):
+        self.bind_calls += 1
         self.tools = list(tools)
         self.tool_choice = kwargs.get("tool_choice")
         return self
 
     def with_structured_output(self, schema):
+        self.structured_calls += 1
         self.schema = schema
         return self
 
@@ -153,3 +157,90 @@ def test_router_model_settings_override_llm_settings(fake_chat):
     assert fake.kwargs["api_key"] == "sk-router"
     assert fake.kwargs["model"] == "router-model"
     assert fake.kwargs["timeout"] == 20
+
+
+def test_fallback_agent_model_owns_router_fallback():
+    from app.graph.rag_run.fallback import FallbackAgentModel
+
+    class _BrokenPrimary:
+        def ready(self):
+            return True
+
+        def decide(self, messages, tools):
+            raise RuntimeError("router unavailable")
+
+        def grade(self, question, contexts):
+            return [True] * len(contexts)
+
+        def rewrite(self, question, history):
+            return question
+
+    model = FallbackAgentModel(_BrokenPrimary())
+
+    rag = model.decide(
+        [SystemMessage(content="router"), HumanMessage(content="AOF")],
+        [],
+    )
+    assert rag.tool_calls[0]["name"] == "retrieve_blog_posts"
+    assert rag.additional_kwargs["router_fallback"] is True
+
+    refuse = model.decide(
+        [SystemMessage(content="router"), HumanMessage(content="今天北京天气怎么样？")],
+        [],
+    )
+    assert refuse.tool_calls[0]["name"] == "decline_question"
+    assert refuse.additional_kwargs["router_fallback"] is True
+
+    direct = model.decide(
+        [SystemMessage(content="router"), HumanMessage(content="hello")],
+        [],
+    )
+    assert direct.tool_calls == []
+    assert direct.additional_kwargs["router_fallback"] is True
+
+
+def test_production_llm_provider_only_owns_generation():
+    from app.clients.llm import LLMProvider, OpenAICompatibleLLM
+
+    for method in ("classify", "grade", "rewrite"):
+        assert not hasattr(OpenAICompatibleLLM, method)
+        assert method not in LLMProvider.__dict__
+
+
+def test_langchain_agent_model_caches_bound_tools_and_grader(fake_chat):
+    model = LangChainAgentModel(_settings())
+    fake = fake_chat.instances[0]
+    tools = ["retrieve", "decline"]
+    fake.response = AIMessage(content="")
+
+    model.decide([HumanMessage(content="hello")], tools)
+    model.decide([HumanMessage(content="hello")], tools)
+
+    assert fake.bind_calls == 1
+
+    model.grade("q", [type("C", (), {"text": "ctx", "title": "T", "section": ""})()])
+    model.grade("q", [type("C", (), {"text": "ctx", "title": "T", "section": ""})()])
+    assert fake.structured_calls == 1
+
+
+def test_openai_llm_reuses_persistent_http_client():
+    from app.clients.llm import OpenAICompatibleLLM
+
+    llm = OpenAICompatibleLLM("http://127.0.0.1:1/v1", "sk-test", "test-model")
+    first = llm._get_client()
+    second = llm._get_client()
+    assert first is second
+    llm.close()
+    assert llm._http_client is None
+
+
+def test_openai_llm_concurrent_client_creation_is_singleton():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.clients.llm import OpenAICompatibleLLM
+
+    llm = OpenAICompatibleLLM("http://127.0.0.1:1/v1", "sk-test", "test-model")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        clients = list(pool.map(lambda _: llm._get_client(), range(16)))
+    assert len({id(client) for client in clients}) == 1
+    llm.close()

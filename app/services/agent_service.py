@@ -46,10 +46,21 @@ class AgentService:
             max_rewrite_retries=settings.max_rewrite_retries,
             agent_model=self.agent_model,
             blog_repository=self.blog,
+            blog_catalog_ttl_seconds=settings.blog_catalog_ttl_seconds,
         )
 
     def ready(self) -> bool:
         return self.readiness_reason() is None
+
+    def close(self) -> None:
+        for dependency in (self.llm, self.blog, self.agent_model):
+            close = getattr(dependency, "close", None)
+            if not callable(close):
+                continue
+            try:
+                close()
+            except Exception:
+                pass
 
     def readiness_reason(self) -> str | None:
         """Stable /readyz reason; never expose connection details."""

@@ -45,6 +45,7 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 | `LLM_API_KEY` | 是（真实 LLM） | LLM（生成）密钥；不进 Git/日志 |
 | `LLM_MODEL` | 是（真实 LLM） | 生成模型；Router/Grader/Rewrite 通过 LangChain `ChatOpenAI` 复用该 OpenAI-compatible 配置，模型需支持 tool calling / function calling |
 | `ROUTER_MODEL` / `ROUTER_BASE_URL` / `ROUTER_API_KEY` / `ROUTER_TIMEOUT_SECONDS` | 否 | 可选：为 LangGraph Router/Grader/Rewrite 单独配置模型与超时；留空复用 `LLM_*`，可把路由切到更快且支持 tool calling 的模型以降低首 token 延迟 |
+| `BLOG_CATALOG_TTL_SECONDS` | 否 | 默认 `300`：`list_blog_posts` 文章目录缓存 TTL；过期后重新抓取，失败时回退旧目录 |
 | `LLM_STREAM_INCLUDE_USAGE` | 否 | 默认 `true`：流式请求 `stream_options.include_usage`；网关不支持时设 `false`，回答仍流式但不发 usage |
 | `REWRITE_ENABLED` | 否 | 默认 `true`：有 BFF 注入的 history 时，用 LLM 生成独立检索 query；失败/关闭时回退原问题 |
 | `RETRIEVAL_MIN_SCORE` | 否 | 默认未配置（关闭）：仅对 `route=rag` 生效的余弦相似度下限；建议先用 `--scan-thresholds` 在 T0 上确认（候选约 `0.50`） |
@@ -238,6 +239,79 @@ docker compose exec agent python scripts/audit_index.py --backend redis
 - 必做验收：新索引 `blog_rag_v4` 上 `run`/`stream` 路由一致（`hello` 不检索、`hello world mysql`/`redis hello`/`AOF` 走 rag）、rag Recall@k 相对 v3 下降 ≤5%、refuse 误答≈0、无答案不产生 citation。
 - 可选 `--generate` 用真实 LLM 统计 citation precision/recall 与 marker 有效率；当前未实现。
 - 这些脚本不是 HTTP 端点，不经 Java BFF，不新增公网入口。
+
+## 7.2 Prometheus + Grafana 监控（ECS Compose）
+
+Agent 镜像已内置 `prometheus-client` 的指标和内部 `/metrics` 端点；该端点不经过 nginx、不开放公网。
+
+在 ECS 上确认 Agent 的内部网络实际名称：
+
+```bash
+cd /root/blog-project/blog-agent
+docker inspect blog-agent --format '{{json .NetworkSettings.Networks}}'
+docker network ls --format '{{.Name}}' | grep -E 'rag-net|blog-assistant'
+```
+
+监控栈使用独立环境文件，避免 Grafana 密码被注入 Agent 容器：
+
+```bash
+cp .env.monitoring.example .env.monitoring
+chmod 600 .env.monitoring
+```
+
+编辑 `.env.monitoring`：
+
+```dotenv
+GRAFANA_ADMIN_USER=admin
+GRAFANA_ADMIN_PASSWORD=<强密码>
+RAG_REDIS_PASSWORD=<与 .env 中一致>
+AGENT_RAG_NETWORK=<实际 rag-net 名称，例如 blog-agent_rag-net>
+```
+
+`GRAFANA_ADMIN_PASSWORD` 或 `RAG_REDIS_PASSWORD` 为空时 Compose 会直接拒绝启动。
+
+启动独立监控栈：
+
+```bash
+docker compose --env-file .env.monitoring -f docker-compose.monitoring.yml up -d
+docker compose --env-file .env.monitoring -f docker-compose.monitoring.yml ps
+```
+
+验证 Agent 指标（仅内部网络）：
+
+```bash
+docker compose exec agent python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())" | head
+```
+
+访问 Grafana（只监听 ECS 的 127.0.0.1:3000，用 SSH 隧道）：
+
+```bash
+ssh -L 3000:127.0.0.1:3000 root@<ecs-ip>
+# 本机浏览器打开 http://127.0.0.1:3000
+```
+
+Prometheus 不发布 host 端口；Grafana 只监听 `127.0.0.1:3000`。
+
+监控配置在：
+
+```text
+docker-compose.monitoring.yml
+.env.monitoring.example
+monitoring/prometheus/prometheus.yml
+monitoring/grafana/provisioning/
+monitoring/grafana/dashboards/blog-agent.json
+```
+
+注意：Grafana 的 `GF_SECURITY_ADMIN_PASSWORD` 只在首次初始化数据库时生效；如果已经初始化过 `grafana-data`，修改环境变量不会自动改已有 admin 密码，需要在 Grafana 内修改或重建该 volume。
+
+注意：
+
+- 镜像必须 pin tag；不使用 `latest`；
+- 监控数据只留在 ECS 内部；`/metrics` 禁止经 nginx 暴露；
+- Gunicorn `-w 2` 已配置 `PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus`，多 worker 指标可聚合；
+- 当前提供 Prometheus/Grafana/node-exporter/redis-exporter；如需容器级 CPU/内存可后续增加 cAdvisor；
+- 不要把 `GRAFANA_ADMIN_PASSWORD`、Redis 密码写入 Git；监控凭据只放在 `.env.monitoring`（已 gitignore），不要放进 Agent 的 `.env`。
 
 ## 8. 日志、指标与资源
 

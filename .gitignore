@@ -6,6 +6,9 @@ __pycache__/
 
 # ===== 本地 secrets =====
 .env
+.env.monitoring
+.env.monitoring.*
+!.env.monitoring.example
 
 # ===== 本地 Compose override（不提交环境专属挂载）=====
 docker-compose.override.yml

@@ -12,3 +12,4 @@ llama-index-core==0.14.26
 llama-index-vector-stores-redis==0.10.0
 llama-index-embeddings-openai==0.8.0
 redisvl==0.4.1
+prometheus-client>=0.21,<1

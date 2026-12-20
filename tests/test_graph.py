@@ -712,6 +712,8 @@ def test_short_query_preprocessor_changes_query_only_when_enabled():
 
     assert enabled_trace.search_query.startswith("用户搜索关键词：AOF")
     assert disabled_trace.search_query == "AOF"
+    assert vectors.calls[0][0].startswith("用户搜索关键词：AOF")
+    assert vectors.calls[1][0] == "AOF"
     assert enabled_trace.route == "rag"
     assert enabled_trace.domain == "redis"
 
@@ -857,3 +859,29 @@ def test_direct_router_content_is_reused_without_second_generation_call():
     assert llm.calls == []
     assert state["answer"] == "你好，我是 RengeTTT 的助手。"
     assert "citation" not in [event.kind for event in events]
+
+
+def test_stream_answer_emits_timing_log_without_content(caplog):
+    caplog.set_level(logging.INFO)
+    question = "这个博客用什么部署？"
+    list(build_graph(_StreamingLLM()).stream_answer(question, request_id="r-timing"))
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("timing ")
+    ]
+    assert len(lines) == 1
+    line = lines[0]
+    for field in (
+        "requestId=r-timing",
+        "routeMs=",
+        "retrieveMs=",
+        "gradeMs=",
+        "rewriteMs=",
+        "firstTokenMs=",
+        "totalMs=",
+    ):
+        assert field in line
+    assert question not in caplog.text
+    assert "这个博客使用 Nginx 部署" not in caplog.text

@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     blog_timeout_seconds: float = 10.0
     blog_page_size: int = 50
     blog_max_pages: int = 1000
+    blog_catalog_ttl_seconds: float = 300.0
 
     vector_backend: Literal["memory", "redis"] = "memory"
     redis_vector_url: str = "redis://localhost:6379/0"

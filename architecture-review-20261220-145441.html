@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Architecture review · blog-agent RAG</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script type="module">
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose" });
+    </script>
+    <style>
+      .seam { stroke-dasharray: 4 4; }
+      .leak { stroke: #dc2626; stroke-width: 2px; }
+      .deep { background: linear-gradient(135deg, #0f172a, #1e293b); }
+      .faded { opacity: .26; }
+      .mass-interface { background: repeating-linear-gradient(0deg, #e2e8f0, #e2e8f0 9px, transparent 9px, transparent 12px); }
+      .bar { height: 12px; border-radius: 2px; }
+    </style>
+  </head>
+  <body class="bg-stone-50 text-slate-900 font-sans">
+    <main class="max-w-5xl mx-auto px-6 py-12 space-y-12">
+      <header class="border-b-2 border-slate-900 pb-5">
+        <div class="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p class="text-xs uppercase tracking-[0.2em] text-slate-500">Architecture review · 2026-12-20</p>
+            <h1 class="font-serif text-4xl mt-1">blog-agent · Agentic RAG</h1>
+          </div>
+          <div class="text-xs text-slate-600 leading-6">
+            <div><span class="inline-block w-3 h-3 bg-white border border-slate-500 mr-2 align-middle"></span>solid box = module</div>
+            <div><span class="inline-block w-6 border-t-2 border-dashed border-slate-500 mr-1 align-middle"></span>dashed line = seam</div>
+            <div><span class="inline-block w-6 border-t-2 border-red-600 mr-1 align-middle"></span>red arrow = leakage</div>
+            <div><span class="inline-block w-3 h-3 deep mr-2 align-middle"></span>thick dark box = deep module</div>
+          </div>
+        </div>
+        <p class="mt-4 text-xs text-slate-500">No <code>GLOSSARY.md</code> or <code>docs/adr/</code> found; domain terms come from <code>SPEC.md</code> §4.2.1 and F-20..F-29.</p>
+      </header>
+
+      <section id="candidates" class="space-y-12">
+
+        <!-- 1 -->
+        <article id="c1" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider px-2 py-1 rounded bg-emerald-100 text-emerald-900">Strong</span>
+            <span class="text-xs font-mono px-2 py-1 rounded bg-slate-100 text-slate-600">in-process</span>
+          </div>
+          <h2 class="font-serif text-2xl mb-2">Collapse the RAG run mass into one deep module</h2>
+          <p class="font-mono text-xs text-slate-500 mb-5">app/graph/rag_graph.py · app/services/agent_service.py · tests/test_graph.py</p>
+
+          <div class="grid md:grid-cols-2 gap-4 mb-5">
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">Before · shallow</p>
+              <div class="grid grid-cols-2 gap-3 items-end h-56">
+                <div>
+                  <div class="mass-interface border border-slate-500 h-44 w-full"></div>
+                  <p class="text-[11px] mt-2 text-center">interface ≈ 14 public ops<br/>+ callers know tool/state shape</p>
+                </div>
+                <div>
+                  <div class="bg-slate-800 h-52 w-full rounded-sm"></div>
+                  <p class="text-[11px] mt-2 text-center">implementation 1060 lines<br/>tools · prompts · grade · cite · SSE · log</p>
+                </div>
+              </div>
+            </div>
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">After · deep</p>
+              <div class="grid grid-cols-2 gap-3 items-end h-56">
+                <div>
+                  <div class="bg-slate-900 text-white text-[11px] p-2 h-12 w-full rounded-sm">run · stream</div>
+                  <p class="text-[11px] mt-2 text-center">interface shrinks</p>
+                </div>
+                <div class="deep text-slate-300 text-[11px] p-3 h-52 w-full rounded-sm leading-5">
+                  <div class="faded">tool schemas</div>
+                  <div class="faded">router / fallback</div>
+                  <div class="faded">threshold / grade / rewrite</div>
+                  <div class="faded">citation / guardrail</div>
+                  <div class="faded">SSE token stream</div>
+                  <div class="text-slate-100 mt-3">one owner · high locality</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p class="text-sm"><strong>Problem:</strong> `RAGGraph` 同时拥有 tool 定义、路由 fallback、检索序列化、Grader/rewrite、citation、SSE 与结构化日志；最近三个 RAG 修复全部落在同一文件，interface 已接近 implementation 的复杂度。</p>
+          <p class="text-sm mt-2"><strong>Solution:</strong> 收敛为一个 deep 的 RAG run module，只向外暴露“运行一次问题 / 流式运行一次问题”；内部把各策略与序列化吸收到 implementation，`AgentService` 只保留 SSE framing。</p>
+          <ul class="text-sm mt-3 grid md:grid-cols-2 gap-x-6 gap-y-1 list-disc pl-5">
+            <li>locality：RAG 策略集中在一个 module</li>
+            <li>interface 缩小为两个操作</li>
+            <li>interface 成为唯一测试面</li>
+            <li>deletion test：删除浅入口不会丢复杂度</li>
+          </ul>
+          <div class="mt-4 rounded-md bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+            Contradicts no ADR. 与 SPEC F-09 “run/stream 共用分支语义”一致，并让该约束有单一实现位置。
+          </div>
+        </article>
+
+        <!-- 2 -->
+        <article id="c2" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider px-2 py-1 rounded bg-emerald-100 text-emerald-900">Strong</span>
+            <span class="text-xs font-mono px-2 py-1 rounded bg-slate-100 text-slate-600">ports &amp; adapters</span>
+          </div>
+          <h2 class="font-serif text-2xl mb-2">Put routing, grading, rewriting behind one model seam</h2>
+          <p class="font-mono text-xs text-slate-500 mb-5">app/clients/agent_llm.py · app/clients/llm.py · app/graph/rag_graph.py · tests/test_agent_llm.py</p>
+
+          <div class="grid md:grid-cols-2 gap-4 mb-5">
+            <div class="border border-slate-200 rounded-lg p-3 bg-stone-50 overflow-x-auto">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-2">Before · duplicate paths + leak</p>
+              <pre class="mermaid">
+flowchart LR
+  R[RAGGraph]
+  A[LangChainAgentModel]
+  L[OpenAICompatibleLLM]
+  F[FakeAgentModel]
+  P[rule_route<br/>in rag_graph.py]
+  C1[ChatOpenAI client]
+  C2[httpx client per call]
+  R --> A
+  R --> L
+  R --> F
+  F -. leak .-> P
+  A --> C1
+  L --> C2
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class F,P leak
+              </pre>
+            </div>
+            <div class="border border-slate-200 rounded-lg p-3 bg-stone-50 overflow-x-auto">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-2">After · one seam, two adapters</p>
+              <pre class="mermaid">
+flowchart LR
+  R[RAG run module]
+  M[Agent model module<br/>decide · grade · rewrite · generate]
+  A1[LangChain adapter<br/>ChatOpenAI]
+  A2[Fake adapter<br/>offline tests]
+  R --> M
+  M --> A1
+  M --> A2
+  classDef deep fill:#0f172a,color:#e2e8f0,stroke:#0f172a;
+  class M deep
+              </pre>
+            </div>
+          </div>
+
+          <p class="text-sm"><strong>Problem:</strong> 路由/Grader/rewrite 同时存在于 `LangChainAgentModel` 与旧 `OpenAICompatibleLLM.classify/grade/rewrite`；`FakeAgentModel` 反向依赖 `rag_graph.rule_route`，形成跨 seam leakage；生产请求同时维护两套 LLM client 配置与连接。</p>
+          <p class="text-sm mt-2"><strong>Solution:</strong> 用一个 deep 的 agent model module 拥有“模型选择、超时、tool binding、结构化输出、失败回退”；`RAGGraph` 只依赖一个 seam，`LangChain` 与 `Fake` 是两个真实 adapter。</p>
+          <ul class="text-sm mt-3 grid md:grid-cols-2 gap-x-6 gap-y-1 list-disc pl-5">
+            <li>two adapters 证明 seam 真实</li>
+            <li>删除重复的 classify/grade/rewrite implementation</li>
+            <li>locality：模型超时与回退只改一处</li>
+            <li>leverage：路由/Grader/Rewrite/生成共享配置</li>
+          </ul>
+        </article>
+
+        <!-- 3 -->
+        <article id="c3" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider px-2 py-1 rounded bg-emerald-100 text-emerald-900">Strong</span>
+            <span class="text-xs font-mono px-2 py-1 rounded bg-slate-100 text-slate-600">in-process</span>
+          </div>
+          <h2 class="font-serif text-2xl mb-2">Deepen retrieval policy and remove the JSON round-trip</h2>
+          <p class="font-mono text-xs text-slate-500 mb-5">app/graph/rag_graph.py · app/repositories/vector_repository.py · app/rag/retrieval_eval.py · app/repositories/blog_repository.py</p>
+
+          <div class="grid md:grid-cols-2 gap-4 mb-5">
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">Before · 6 thin hops</p>
+              <div class="space-y-2 text-xs">
+                <div class="border-l-4 border-slate-400 pl-3 py-1">VectorRepository.retrieve</div>
+                <div class="border-l-4 border-slate-400 pl-3 py-1">tool closure：threshold + category + json.dumps</div>
+                <div class="border-l-4 border-slate-400 pl-3 py-1">ToolNode → ToolMessage(string)</div>
+                <div class="border-l-4 border-red-500 pl-3 py-1 text-red-700">_collect_contexts：json.loads + _chunk_from_payload</div>
+                <div class="border-l-4 border-slate-400 pl-3 py-1">Grader：again reads RetrievedChunk</div>
+                <div class="border-l-4 border-slate-400 pl-3 py-1">Citation：again reads RetrievedChunk</div>
+              </div>
+            </div>
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">After · one policy owner</p>
+              <div class="deep rounded-md p-4 text-slate-200 text-xs leading-6 h-full">
+                <div class="text-white font-semibold mb-2">Retrieval module</div>
+                <div>query rewrite · top_k · threshold · category filter</div>
+                <div>returns typed <span class="font-mono">RetrievedChunk</span></div>
+                <div class="text-slate-400 mt-3">tool adapter only at ToolMessage edge</div>
+                <div class="text-slate-400">eval / trace / live share same policy</div>
+              </div>
+            </div>
+          </div>
+
+          <p class="text-sm"><strong>Problem:</strong> 检索策略（阈值、category、top_k、short-query）散落在 tool closure、`retrieval_eval`、`trace` 与 `_chunk_from_payload`；每个 metadata 字段都要在序列化和反序列化两侧同时修改，类型信息在 `ToolMessage` 边界丢失。</p>
+          <p class="text-sm mt-2"><strong>Solution:</strong> 把一个 deep 的 retrieval module 放在 typed `RetrievedChunk` 上，检索策略只实现一次；LangGraph tool seam 只负责与 `ToolMessage` 之间的编解码。列表工具使用同一 policy adapter 读取 post catalog。</p>
+          <ul class="text-sm mt-3 grid md:grid-cols-2 gap-x-6 gap-y-1 list-disc pl-5">
+            <li>locality：阈值/category/top_k 一处修改</li>
+            <li>删除重复 payload 解析</li>
+            <li>eval/trace/live 共用 policy</li>
+            <li>typed interface 便于 fake adapter 测试</li>
+          </ul>
+        </article>
+
+        <!-- 4 -->
+        <article id="c4" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider px-2 py-1 rounded bg-amber-100 text-amber-900">Worth exploring</span>
+            <span class="text-xs font-mono px-2 py-1 rounded bg-slate-100 text-slate-600">ports &amp; adapters</span>
+          </div>
+          <h2 class="font-serif text-2xl mb-2">Cache bound model runners, HTTP connections, and post catalog</h2>
+          <p class="font-mono text-xs text-slate-500 mb-5">app/clients/agent_llm.py · app/clients/llm.py · app/repositories/blog_repository.py · app/graph/rag_graph.py</p>
+
+          <div class="grid md:grid-cols-2 gap-4 mb-5">
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">Before · per-request setup</p>
+              <div class="space-y-3 text-xs">
+                <div>
+                  <div class="flex justify-between"><span>Router bind_tools + invoke</span><span class="text-slate-500">every request</span></div>
+                  <div class="bar bg-red-500 w-11/12 mt-1"></div>
+                </div>
+                <div>
+                  <div class="flex justify-between"><span>new httpx.Client in llm.py</span><span class="text-slate-500">every complete/stream</span></div>
+                  <div class="bar bg-amber-500 w-9/12 mt-1"></div>
+                </div>
+                <div>
+                  <div class="flex justify-between"><span>list_blog_posts → public API</span><span class="text-slate-500">every list request</span></div>
+                  <div class="bar bg-amber-500 w-8/12 mt-1"></div>
+                </div>
+                <div>
+                  <div class="flex justify-between"><span>grade with_structured_output</span><span class="text-slate-500">every grade</span></div>
+                  <div class="bar bg-amber-400 w-6/12 mt-1"></div>
+                </div>
+              </div>
+              <p class="text-[11px] text-slate-400 mt-3">示意：来自日志中 OpenAITimeoutError / elapsedMs=12360 与代码路径，不是基准测试。</p>
+            </div>
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">After · persistent adapters</p>
+              <div class="space-y-3 text-xs">
+                <div>
+                  <div class="flex justify-between"><span>bind_tools cached once</span><span class="text-emerald-700">reuse</span></div>
+                  <div class="bar bg-emerald-500 w-2/12 mt-1"></div>
+                </div>
+                <div>
+                  <div class="flex justify-between"><span>shared HTTP pool</span><span class="text-emerald-700">reuse</span></div>
+                  <div class="bar bg-emerald-500 w-2/12 mt-1"></div>
+                </div>
+                <div>
+                  <div class="flex justify-between"><span>post catalog TTL cache</span><span class="text-emerald-700">hit</span></div>
+                  <div class="bar bg-emerald-500 w-1/12 mt-1"></div>
+                </div>
+                <div>
+                  <div class="flex justify-between"><span>stage latency logged</span><span class="text-slate-500">router / retrieve / grade / first token</span></div>
+                  <div class="bar bg-slate-300 w-4/12 mt-1"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p class="text-sm"><strong>Problem:</strong> 每个请求都会重新 `bind_tools` / `with_structured_output`；`OpenAICompatibleLLM` 每次 `complete`/`stream_complete` 都新建 `httpx.Client`；`list_blog_posts` 每次请求都遍历博客公开内容；而日志只有准备阶段总耗时，无法判断首 token 延迟卡在哪一段。</p>
+          <p class="text-sm mt-2"><strong>Solution:</strong> 把连接与可复用 runner 放进 adapter 的生命周期（模型、HTTP、catalog 各一个 adapter），并给 prepare 阶段输出 router/retrieve/grade 分项耗时；用真实指标决定是否启用 Router 独立小模型。</p>
+          <ul class="text-sm mt-3 grid md:grid-cols-2 gap-x-6 gap-y-1 list-disc pl-5">
+            <li>leverage：一次缓存，所有请求复用</li>
+            <li>连接复用降低首 token 前置延迟</li>
+            <li>post catalog 不再重复打公开接口</li>
+            <li>latency 可测量，不靠感觉调参</li>
+          </ul>
+        </article>
+
+        <!-- 5 -->
+        <article id="c5" class="bg-white border border-slate-200 rounded-xl p-6 shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider px-2 py-1 rounded bg-amber-100 text-amber-900">Worth exploring</span>
+            <span class="text-xs font-mono px-2 py-1 rounded bg-slate-100 text-slate-600">in-process</span>
+          </div>
+          <h2 class="font-serif text-2xl mb-2">Move citation and stream policy into one module</h2>
+          <p class="font-mono text-xs text-slate-500 mb-5">app/graph/rag_graph.py · app/clients/llm.py · tests/test_graph.py · tests/test_llm_streaming.py</p>
+
+          <div class="grid md:grid-cols-2 gap-4 mb-5">
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">Before · scattered citation rules</p>
+              <div class="space-y-1 text-[11px]">
+                <div class="h-8 border-l-4 border-slate-400 pl-2 flex items-center">LLM prompt：必须输出 [n]</div>
+                <div class="h-8 border-l-4 border-slate-400 pl-2 flex items-center">_CitationMarkerFilter：流式截断</div>
+                <div class="h-8 border-l-4 border-slate-400 pl-2 flex items-center">_clean_markers：guardrail</div>
+                <div class="h-8 border-l-4 border-red-500 pl-2 flex items-center text-red-700">_validate_citations：marker + fallback</div>
+                <div class="h-8 border-l-4 border-slate-400 pl-2 flex items-center">stream_answer：事件顺序</div>
+                <div class="h-8 border-l-4 border-slate-400 pl-2 flex items-center">run() graph：另一条路径</div>
+              </div>
+            </div>
+            <div class="border border-slate-200 rounded-lg p-4 bg-stone-50">
+              <p class="text-xs uppercase tracking-wider text-slate-500 mb-3">After · one citation seam</p>
+              <div class="deep text-slate-200 text-xs rounded-md p-4 leading-6 h-full">
+                <div class="text-white font-semibold mb-2">Citation &amp; stream policy module</div>
+                <div>marker parsing · ordering · dedupe</div>
+                <div>context fallback citations</div>
+                <div>stream-safe filtering &amp; events</div>
+                <div class="text-slate-400 mt-3">run / stream 共用同一策略</div>
+              </div>
+            </div>
+          </div>
+
+          <p class="text-sm"><strong>Problem:</strong> 最近一次 citation 修复涉及 prompt、流式 filter、guardrail、`_validate_citations`、`_context_citations` 与 SSE 输出六个位置；marker 编号与 citation 事件顺序的规则也分散，测试只能通过 `RAGGraph` 间接观察。</p>
+          <p class="text-sm mt-2"><strong>Solution:</strong> 把 citation/stream 规则集中成一个 deep module：负责 marker 解析、编号顺序、兜底 citation、流式过滤与事件生成；生成 prompt 只保留“需要引用”的契约说明，图与 `run()` 均调用同一策略。</p>
+          <ul class="text-sm mt-3 grid md:grid-cols-2 gap-x-6 gap-y-1 list-disc pl-5">
+            <li>locality：citation bug 集中一处</li>
+            <li>接口测试覆盖跨 chunk marker</li>
+            <li>run/stream 行为不再漂移</li>
+            <li>implementation 吸收编号/去重细节</li>
+          </ul>
+        </article>
+
+      </section>
+
+      <section id="top-recommendation" class="bg-slate-900 text-slate-100 rounded-xl p-6">
+        <p class="text-xs uppercase tracking-[0.2em] text-slate-400">Top recommendation</p>
+        <h2 class="font-serif text-2xl mt-1"><a href="#c1" class="underline decoration-emerald-400 underline-offset-4">1 · Collapse the RAG run mass into one deep module</a></h2>
+        <p class="text-sm text-slate-300 mt-2">先收敛 `RAGGraph` 的 interface：它同时承担路由、检索策略、citation、stream 与日志，是最近所有 RAG 修改的热点；把内部 responsibility 收进一个 deep module 后，后续的 model seam、retrieval seam、citation seam 才有清晰的落点。</p>
+      </section>
+    </main>
+  </body>
+</html>

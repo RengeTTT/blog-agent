@@ -1,0 +1,67 @@
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: blog-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=0.0.0.0:9090
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks: [agent-net, monitoring-net]
+    depends_on: [node-exporter, redis-exporter]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: blog-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_HTTP_ADDR: 0.0.0.0
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [monitoring-net]
+    depends_on: [prometheus]
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: blog-node-exporter
+    restart: unless-stopped
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro,rslave
+    networks: [monitoring-net]
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    container_name: blog-redis-exporter
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://blog-redis-vector:6379
+      REDIS_PASSWORD: ${RAG_REDIS_PASSWORD:?set RAG_REDIS_PASSWORD in .env}
+    networks: [agent-net, monitoring-net]
+
+networks:
+  agent-net:
+    external: true
+    name: ${AGENT_RAG_NETWORK:-blog-agent_rag-net}
+  monitoring-net:
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  grafana-data:

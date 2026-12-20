@@ -6,6 +6,10 @@ from pathlib import Path
 from statistics import mean
 
 from app.graph.rag_graph import rule_route
+from app.graph.rag_run.retrieval import (
+    filter_chunks_by_score,
+    passes_score_threshold,
+)
 from app.repositories.vector_repository import VectorRepository
 from app.schemas.documents import RetrievedChunk
 
@@ -256,10 +260,8 @@ def _is_no_answer(result: ItemResult, retrieval_min_score: float | None) -> bool
         return False
     if not result.chunks:
         return True
-    if (
-        retrieval_min_score is not None
-        and result.top1_score is not None
-        and result.top1_score < retrieval_min_score
+    if result.top1_score is not None and not passes_score_threshold(
+        result.top1_score, retrieval_min_score
     ):
         return True
     return False
@@ -274,13 +276,7 @@ def _retrieval_metrics(
         return round(mean(values), 4) if values else None
 
     def kept_chunks(result: ItemResult) -> tuple[RetrievedChunk, ...]:
-        if retrieval_min_score is None:
-            return result.chunks
-        return tuple(
-            chunk
-            for chunk in result.chunks
-            if float(chunk.score) >= retrieval_min_score
-        )
+        return tuple(filter_chunks_by_score(list(result.chunks), retrieval_min_score))
 
     answerable = [result for result in results if result.item.answerable]
     section_results = [

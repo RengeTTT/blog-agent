@@ -17,10 +17,14 @@ from app.services.agent_service import AgentService
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Clients are deliberately lazy: import/startup must not load models or block
     # on Redis. /readyz is the explicit readiness gate.
     yield
+    agent = getattr(app.state, "agent", None)
+    close = getattr(agent, "close", None)
+    if callable(close):
+        close()
 
 
 def create_app(
