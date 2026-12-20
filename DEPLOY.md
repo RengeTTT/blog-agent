@@ -270,11 +270,19 @@ AGENT_RAG_NETWORK=<实际 rag-net 名称，例如 blog-agent_rag-net>
 
 `GRAFANA_ADMIN_PASSWORD` 或 `RAG_REDIS_PASSWORD` 为空时 Compose 会直接拒绝启动。
 
-启动独立监控栈：
+启动独立监控栈（只需首次执行；容器带 `restart: unless-stopped`，之后 Docker 会自动拉起）：
 
 ```bash
-docker compose --env-file .env.monitoring -f docker-compose.monitoring.yml up -d
-docker compose --env-file .env.monitoring -f docker-compose.monitoring.yml ps
+./scripts/monitoring.sh up -d
+./scripts/monitoring.sh ps
+```
+
+`scripts/monitoring.sh` 只是封装 `docker compose --env-file .env.monitoring -f docker-compose.monitoring.yml`，日常查看/排障可以继续用：
+
+```bash
+./scripts/monitoring.sh ps
+./scripts/monitoring.sh logs -f --tail=100
+./scripts/monitoring.sh restart
 ```
 
 验证 Agent 指标（仅内部网络）：
@@ -284,14 +292,25 @@ docker compose exec agent python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())" | head
 ```
 
-访问 Grafana（只监听 ECS 的 127.0.0.1:3000，用 SSH 隧道）：
+从本地查看 Grafana 和 Prometheus（两者只绑定 ECS 的 `127.0.0.1`）：
 
 ```bash
-ssh -L 3000:127.0.0.1:3000 root@<ecs-ip>
-# 本机浏览器打开 http://127.0.0.1:3000
+ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 root@<ecs-ip>
+# 本机浏览器打开 http://127.0.0.1:3000 （Grafana）
+# 本机浏览器打开 http://127.0.0.1:9090 （Prometheus）
 ```
 
-Prometheus 不发布 host 端口；Grafana 只监听 `127.0.0.1:3000`。
+可以写进本地 `~/.ssh/config`（不是 bash 命令），之后直接 `ssh blog-ecs` 即自动建立隧道：
+
+```sshconfig
+Host blog-ecs
+  HostName <ecs-ip>
+  User root
+  LocalForward 3000 127.0.0.1:3000
+  LocalForward 9090 127.0.0.1:9090
+```
+
+Security group 不需要打开 3000/9090；只通过 SSH 隧道访问。Grafana 和 Prometheus 都只绑定 ECS loopback，不发布公网端口。
 
 监控配置在：
 

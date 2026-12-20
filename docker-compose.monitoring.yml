@@ -11,6 +11,8 @@ services:
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
     networks: [agent-net, monitoring-net]
     depends_on: [node-exporter, redis-exporter]
 
