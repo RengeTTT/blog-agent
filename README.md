@@ -1,257 +1,320 @@
 # blog-agent
 
-> 独立 RAG Agent 项目，与 `blog-nginx` 解耦。  
-> 当前状态：**聊天/SSE + 短期会话上下文 + LangGraph 官方 Agentic RAG 路由重构已完成**；路由使用 `ChatOpenAI.bind_tools` + `ToolNode` + 条件边 + `with_structured_output` Grader，LlamaIndex 继续负责 Redis 向量检索。`blog_rag_v4` 已构建并切换（旧 `blog_rag_v3` 保留回滚），`RETRIEVAL_MIN_SCORE=0.50`；`GRADER_ENABLED`/`CATEGORY_FILTER_ENABLED`/`SHORT_QUERY_REWRITE_ENABLED` 默认关闭。Phase 3（BM25/rerank）dense baseline 已达标、暂不启用。
+个人博客的 RAG Agent：基于 **LangGraph Agentic RAG**、**LlamaIndex Redis Vector** 和 OpenAI-compatible 模型，为博客前台提供带引用溯源、流式输出和可评估检索链路的问答能力。
 
-## 文档
+> 本项目只负责 RAG Agent 本身；公开聊天入口、登录/配额、SSE 转发和博客文章 API 由外部 Java BFF / 博客后端负责。Agent 默认只作为内部服务运行，不直接向公网暴露端口。
 
-| 文件 | 作用 |
-|---|---|
-| [SPEC.md](SPEC.md) | 最高工程约束：边界、功能、安全、验收、TBD 决策 |
-| [API.md](API.md) | Agent 内部接口、SSE、错误、Citation |
-| [DEPLOY.md](DEPLOY.md) | FastAPI、Docker、Redis Vector、入库、回滚 |
-| README.md | 入口与导航，不新增硬约束 |
+## 核心特性
 
-文档层级：
+- **LangGraph 官方 Agentic RAG 拓扑**
+  - `ChatOpenAI.bind_tools` 由模型决定是否检索，不依赖关键词硬编码路由；
+  - `ToolNode` 执行 `retrieve_blog_posts` / `list_blog_posts` / `decline_question`；
+  - 条件边处理 `rag` / `direct` / `refuse` 分支；
+  - `with_structured_output` Grader 做文档相关性评估；
+  - 受控 `rewrite → route` 重试循环，超过预算返回固定无答案。
+- **LlamaIndex 原生检索层**
+  - `RedisVectorStore` + `VectorStoreIndex.as_retriever`；
+  - 支持 `MetadataFilters(category=...)`；
+  - 文章按 heading section 切块，保留 `section` / `anchor`；
+  - 独立的 `RetrievalPolicy` 统一 top_k、余弦阈值、category 过滤和 short-query 预处理。
+- **引用与流式输出**
+  - SSE 事件顺序：`meta → status? → token* → citation* → usage? → done`；
+  - citation 只来自实际检索并过滤后的上下文；
+  - 支持 `[n]` 标记、越界 marker 过滤，以及模型漏写 marker 时的上下文引用兜底；
+  - 生成 provider 支持 `reasoning_content`、usage 和流式回退。
+- **可评估的 RAG**
+  - 32 条 T0 golden set；
+  - hit@1 / hit@k / recall@k / MRR / section_hit；
+  - route / domain accuracy、greeting bypass、false refusal/answer、no-answer accuracy；
+  - 阈值扫描、离线检索 trace 和索引体检 CLI。
+- **可观测性**
+  - 结构化日志：`route` / `retrieval` / `timing`；
+  - 内部 Prometheus `/metrics`；
+  - 独立 Docker Compose 监控栈：Prometheus + Grafana + node-exporter + redis-exporter。
+- **工程约束**
+  - 服务日志不记录问题原文、回答、chunk、prompt 或 Grader 理由；
+  - metrics label 只用低基数枚举；
+  - 测试默认使用 memory vector + fake LLM/embedding，不依赖外部服务。
+
+## 架构
 
 ```text
-SPEC.md  >  API.md / DEPLOY.md  >  README.md
+                    ┌──────────────────────────────┐
+用户 / 博客前端 ──> │ Java BFF / 博客后端（外部）   │
+                    └──────────────┬───────────────┘
+                                   │ 内部 HTTP + SSE
+                                   ▼
+┌────────────────────────────────────────────────────────────┐
+│ blog-agent                                                  │
+│                                                            │
+│  FastAPI /v1/chat/stream                                   │
+│        │                                                   │
+│        ▼                                                   │
+│  AgentService（SSE framing / meta / done / error）          │
+│        │                                                   │
+│        ▼                                                   │
+│  RAGGraph（兼容 facade） → app/graph/rag_run/               │
+│     route → ToolNode → collect → grade → generate          │
+│       │             └─ rewrite → route（有界重试）           │
+│       └─ direct / refuse（不检索）                          │
+│        │                                                   │
+│        ├── AgentModel（LangChain / Fake / Fallback）        │
+│        ├── RetrievalPolicy（category / threshold / top_k）  │
+│        ├── Tool codec（RetrievedChunk ↔ ToolMessage）       │
+│        ├── CitationPolicy（marker / citation / fallback）   │
+│        └── metrics.py（Prometheus counters / histograms）   │
+│                                                            │
+│  LlamaIndex RedisVectorStore ◀── Redis 8 Vector（独立实例）  │
+└──────────────────────┬─────────────────────────────────────┘
+                       │
+                       ├── 博客公开 API（入库 / 文章目录）
+                       └── LLM / Embedding provider
 ```
 
-## 项目边界
+### 请求执行链
 
-- 本项目只负责 RAG Agent：入库、检索、生成、引用、内部 SSE。
-- 博客站点、Java 业务、管理端、生产 Nginx 继续由 `blog-nginx` 负责。
-- Java BFF 是唯一公开入口，Agent 本身不公开端口、不被浏览器直连；两者通过显式 `blog-assistant-net` 通信。
-- 语料仅为博客已发布文章。
-- Agent 通过博客公开 API 读取内容；不读博客主 Redis、不持有 admin token、不调用 views/likes。
-- Agent 使用独立 `redis-vector`，不与博客主 Redis 混用。
-- 不修改 `blog-nginx`、不执行 Git 操作。
+1. **Router**：模型看到问题 + 有界 history，决定直接回答、调用检索工具、列出文章或拒答。
+2. **Retrieve**：`retrieve_blog_posts` 经过 `RetrievalPolicy` 调用 LlamaIndex retriever；`list_blog_posts` 读取带 TTL 的 post catalog。
+3. **Collect**：`ToolMessage` 通过单一 codec 解码回 typed `RetrievedChunk`。
+4. **Grade**：开启 Grader 时只保留相关上下文；全部不相关则最多按 `MAX_REWRITE_RETRIES` 重试。
+5. **Generate**：流式生成答案；direct 分支优先复用 Router 的直接回答，避免第二次 LLM 调用。
+6. **Citation / Guardrail**：只允许真实上下文对应的引用编号，清理越界 marker，保证无答案不产生 citation。
 
-## 工程结构
+## 技术栈
+
+| 层 | 选型 |
+|---|---|
+| Web | FastAPI + Gunicorn/Uvicorn |
+| RAG 编排 | LangGraph `StateGraph`、`ToolNode`、`bind_tools` |
+| Retriever / Index | LlamaIndex + Redis 8 Vector (`RedisVectorStore`、`redisvl`) |
+| LLM | OpenAI-compatible provider，支持 tool calling / function calling |
+| Embedding | DashScope `text-embedding-v4`（1024 维，OpenAI-compatible）或 OpenAI-compatible |
+| 向量存储 | Redis 8 Query Engine（独立 `redis-vector` 实例） |
+| 监控 | Prometheus + Grafana（ECS 自托管 Docker Compose） |
+| 测试 | pytest，memory/fake 模式下无外网依赖 |
+
+## 项目结构
 
 ```text
 blog-agent/
-  SPEC.md / API.md / DEPLOY.md / README.md
-  requirements.txt
-  requirements-prod.txt
-  requirements-dev.txt
-  requirements-embeddings.txt   # 可选本地 embedding
-  pyproject.toml
-  .env.example
-  Dockerfile
-  docker-compose.yml
-  app/
-    main.py                     # create_app / app
-    api/v1/chat.py              # /v1/chat/stream
-    api/v1/health.py            # /healthz /readyz
-    core/config.py
-    schemas/
-    services/
-    repositories/
-    rag/
-    graph/
-    clients/
-    utils/
-  scripts/
-    demo.py                     # 本地 Mock + fake embedding 完整演示
-    smoke.py                    # 对运行中的 Agent 做 HTTP SSE 冒烟
-    trace_retrieval.py          # 只读单条检索 trace
-    eval_retrieval.py           # golden set 检索指标
-    audit_index.py              # 只读索引体检（stale/orphan/doc_id）
-  evals/
-    retrieval_golden.jsonl      # 检索 golden set（32 条 T0 样本，可继续补充）
-  tests/
+├── app/
+│   ├── main.py                 # FastAPI 应用 / lifespan
+│   ├── api/v1/                 # /v1/chat/stream、/healthz、/readyz、/metrics
+│   ├── core/
+│   │   ├── config.py           # Settings / 环境变量
+│   │   ├── metrics.py          # Prometheus metrics seam
+│   │   └── logging.py
+│   ├── clients/
+│   │   ├── agent_llm.py        # AgentModel、LangChainAgentModel、FakeAgentModel
+│   │   ├── llm.py              # 生成 LLM provider
+│   │   └── embeddings.py       # Embedding provider
+│   ├── graph/
+│   │   ├── rag_graph.py        # 兼容 facade
+│   │   └── rag_run/            # RAG run 内部模块
+│   │       ├── state.py        # RAGState / RetrievalTrace / GraphEvent
+│   │       ├── rules.py        # Router fallback 规则与 prompt
+│   │       ├── fallback.py     # FallbackAgentModel
+│   │       ├── tools.py        # ToolNode 工具适配
+│   │       ├── retrieval.py    # RetrievalPolicy
+│   │       ├── codec.py        # ToolMessage 编解码
+│   │       ├── catalog.py      # PostCatalog TTL 缓存
+│   │       ├── citations.py    # citation / marker policy
+│   │       └── runner.py       # RAGGraph 编排
+│   ├── repositories/           # Blog API / Redis Vector 适配
+│   ├── services/               # 入库、AgentService
+│   ├── rag/                    # 切块、索引体检、检索评估
+│   ├── schemas/                # Pydantic / dataclass schemas
+│   └── gunicorn_conf.py        # Gunicorn + multiprocess metrics 生命周期
+├── evals/
+│   ├── retrieval_golden.jsonl  # 32 条 T0 golden set
+│   └── README.md
+├── monitoring/
+│   ├── prometheus/prometheus.yml
+│   └── grafana/                # 自动配置 datasource + dashboard
+├── scripts/
+│   ├── audit_index.py          # 只读索引体检
+│   ├── eval_retrieval.py       # golden set / threshold 评估
+│   ├── trace_retrieval.py      # 单条检索 trace
+│   ├── smoke.py                # SSE 冒烟
+│   ├── demo.py                 # 本地演示
+│   └── monitoring.sh           # 监控 Compose 封装
+├── tests/                      # 161 个单元测试
+├── docker-compose.yml          # Agent + Redis Vector
+├── docker-compose.monitoring.yml
+├── Dockerfile
+├── SPEC.md / API.md / DEPLOY.md / GLOSSARY.md
+├── .env.example
+└── .env.monitoring.example
 ```
 
-## 当前实现默认
+## 快速开始
 
-本地/测试默认不依赖外部模型和 Redis：
+### 1. 本地运行（fake / memory）
 
-- `VECTOR_BACKEND=memory`
-- `EMBEDDING_PROVIDER=fake`
-- `LLM_PROVIDER=fake`
-- `X_INTERNAL_TOKEN=dev-internal-token`
-
-这用于测试和离线演示，不代表生产选型。Embedding 已支持 DashScope 的
-`text-embedding-v4`（LlamaIndex OpenAI-compatible）。LLM 支持 `fake` / `openai`；
-百度等兼容接口统一使用 `LLM_PROVIDER=openai`，通过 `LLM_BASE_URL`、`LLM_MODEL`、
-`LLM_API_KEY` 配置，不使用单独的 `baidu` provider。
-
-流式默认请求 `stream_options.include_usage` 以获取 usage；网关不支持时设
-`LLM_STREAM_INCLUDE_USAGE=false`，回答仍可流式但不发送 usage。非流式回退不发送 usage。
-
-短期会话上下文由 Java BFF 管理（`assistant:conversation:*`，默认 7 天、8 条消息），
-Agent 只接收有界 `history`；可用 `REWRITE_ENABLED=false` 关闭历史感知的查询改写。
-
-Agentic RAG（0.5.0）新增配置默认保守：
-
-```dotenv
-# 留空/注释表示关闭阈值
-# RETRIEVAL_MIN_SCORE=0.50
-GRADER_ENABLED=false
-CATEGORY_FILTER_ENABLED=false
-SHORT_QUERY_REWRITE_ENABLED=false
-MAX_REWRITE_RETRIES=1
-```
-
-- 路由使用 LangGraph 官方 Agentic RAG：`ChatOpenAI.bind_tools` 判断是否调用 `retrieve_blog_posts`、`list_blog_posts`（宽泛/文章列表问题）或 `decline_question`，`ToolNode` 执行工具，无 tool call 走 direct 分支并优先复用 Router 返回的直接回答；`hello`/`你好`/emoji/`hello world`/能力引用类元问题不检索；`hello world mysql`、`redis hello`、`AOF` 走 `rag`。
-- Router/Grader/Rewrite 复用 `LLM_*` 配置，也可用 `ROUTER_MODEL`/`ROUTER_BASE_URL`/`ROUTER_API_KEY`/`ROUTER_TIMEOUT_SECONDS` 单独配置更快、支持 tool calling 的模型；模型需支持 tool calling / function calling；`rule_route` 仅作为 LLM 不可用或输出非法时的兜底。
-- `RETRIEVAL_MIN_SCORE` 只对 `rag` 生效；无有效上下文时固定无答案且不调用生成 LLM。
-- `GRADER_ENABLED=true` 时只把相关 contexts 交给生成；全部不相关时按 `MAX_REWRITE_RETRIES` 重试 rewrite；解析失败回退阈值上下文。
-- `CATEGORY_FILTER_ENABLED=true` 需要含 `category TAG` 的新索引 `blog_rag_v4`；Domain 为 `unknown/other` 时全局检索 + 阈值。
-
-## 生产 Embedding（DashScope · LlamaIndex）
-
-Embedding 和 LLM 的凭据已经分开，不再复用 `LLM_BASE_URL` / `LLM_API_KEY`：
-
-```dotenv
-EMBEDDING_PROVIDER=dashscope
-EMBEDDING_MODEL=text-embedding-v4
-EMBEDDING_BASE_URL=https://<workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-EMBEDDING_API_KEY=sk-...
-EMBEDDING_DIM=1024
-EMBEDDING_BATCH_SIZE=10
-EMBEDDING_TIMEOUT_SECONDS=30
-```
-
-说明：
-
-- `text-embedding-v4` 默认维度是 **1024**，也支持 2048/1536/1024/768/512/256/128/64；`EMBEDDING_DIM` 必须与实际输出一致。
-- DashScope OpenAI-compatible 接口一次最多 10 条 input，因此 `EMBEDDING_BATCH_SIZE=10`。
-- `EMBEDDING_PROVIDER=openai` 也可以；`dashscope` 是本项目对 OpenAI-compatible DashScope 的别名。
-- 更换 embedding 模型或维度后，必须重建 Redis 向量索引并全量重新入库。
-- API Key 从阿里云百炼（Model Studio）控制台的 **API Key** 页面获取；注意地域和业务空间要与
-  `EMBEDDING_BASE_URL` 匹配，不能跨地域混用。
-
-API Key 页面（北京示例）：
-`https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key`
-
-## 本地运行
+要求 Python 3.11–3.13。
 
 ```bash
-cd F:\AI-Tools\test\proj2\blog-agent
+git clone https://github.com/RengeTTT/blog-agent.git
+cd blog-agent
+
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt -r requirements-dev.txt
+# Windows: .venv\Scripts\activate
+source .venv/bin/activate
 
-# 博客 Mock（另一个终端）
-cd ..\blog-nginx
-node server/mock-server.js
+pip install -r requirements.txt -r requirements-dev.txt
+cp .env.example .env
 ```
 
-启动 Agent：
+`.env` 至少保留本地测试模式：
+
+```dotenv
+VECTOR_BACKEND=memory
+EMBEDDING_PROVIDER=fake
+LLM_PROVIDER=fake
+X_INTERNAL_TOKEN=dev-internal-token
+```
+
+启动：
 
 ```bash
-cd ..\blog-agent
 uvicorn app.main:app --reload --port 8000
 ```
 
 健康检查：
 
 ```bash
-curl.exe -s http://127.0.0.1:8000/healthz
-curl.exe -s http://127.0.0.1:8000/readyz
+curl -s http://127.0.0.1:8000/healthz
+curl -s http://127.0.0.1:8000/readyz
 ```
 
-SSE（建议用 ASCII 测试串，避免 Windows curl 参数编码问题）：
-
-```powershell
-curl.exe -N -X POST http://127.0.0.1:8000/v1/chat/stream `
-  -H "Content-Type: application/json" `
-  -H "X-Internal-Token: dev-internal-token" `
-  -H "Accept: text/event-stream" `
-  -d "{\"message\":\"hello\",\"requestId\":\"smoke-1\"}"
-```
-
-## 本地完整演示
-
-`scripts/demo.py` 会从博客 Mock 入库 6 篇已发布文章，然后在本进程内用 fake embedding/LLM 跑完整 Retrieval + SSE：
+调用内部 SSE 接口：
 
 ```bash
-cd F:\AI-Tools\test\proj2\blog-agent
-.venv\Scripts\python.exe scripts\demo.py
+curl -N -X POST http://127.0.0.1:8000/v1/chat/stream \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -H "X-Internal-Token: dev-internal-token" \
+  -d '{"message":"这个博客主要写什么？","requestId":"local-1"}'
 ```
 
-## 测试
+### 2. 运行测试
 
 ```bash
-.venv\Scripts\python.exe -m pytest -q
+python -m pytest -q
 ```
 
-当前结果：**136 passed**（LangGraph 官方 Agentic RAG 路由重构）。  
-测试覆盖：切块（fence/heading/锚点/heading-only）、published 过滤、增量/全量入库、category 规范化/重建、stale 删除、LangGraph `StateGraph`/`ToolNode`/`bind_tools` 路由、direct/refuse/rag 分支、Grader + rewrite retry、阈值与 category 过滤、short-query 开关、引用/通用问题/流式回退、短期 history 与 query rewrite、历史问题正反例、route/domain/阈值评估、检索 trace/结构化日志脱敏、golden 指标、索引体检、新旧索引前缀隔离、citation section/snippet/越界 marker、Redis `ref_doc_id` 删除回归、usage、415/405/readyz、内部 token、参数校验、SSE 契约。
+当前测试数量：
 
-0.5.x 待补验证：真实 Redis `FT._LIST`/`blog_rag_v4` 全量重建、服务器端 anchor/category 与前端 heading id 对比、真实 embedding/LLM 的 Router/Grader/阈值扫描与 citation precision/recall。
+```text
+161 passed
+```
 
-## 检索质量、Agentic RAG 与引用溯源（代码已实现，索引与部署待执行）
+测试覆盖切块、入库、路由、ToolNode、Grader/retry、阈值与 category 过滤、citation marker、SSE 契约、Redis repository、post catalog 缓存、metrics、gunicorn 多进程配置、检索评估等。
 
-规范见 `SPEC.md` §4.2.1、F-20~F-29 与 `API.md §3.5`。路由已迁移为 LangGraph 官方 Agentic RAG：`ChatOpenAI.bind_tools`、`ToolNode`、LangGraph 条件边、`with_structured_output` Grader 和受控 rewrite 循环；LlamaIndex 继续负责 Redis 向量检索（`RedisVectorStore` + `VectorStoreIndex.as_retriever` + `MetadataFilters`），不使用 `RouterQueryEngine` 承担顶层路由。已提供本地只读 trace/eval/audit、结构化检索日志、citation `section/snippet/anchor`、heading 级切块与阈值评估。当前检索仍是 dense vector，暂不加 BM25/rerank。
+## 配置说明
+
+核心环境变量见 `.env.example`。常用配置：
+
+| 变量 | 说明 |
+|---|---|
+| `BLOG_API_BASE` | 博客公开文章 API |
+| `VECTOR_BACKEND` | `memory` / `redis` |
+| `REDIS_VECTOR_URL` | 独立 Redis Vector URL |
+| `INDEX_NAME` | Redis Vector 索引名 |
+| `EMBEDDING_PROVIDER` | `fake` / `dashscope` / `openai` / `local` |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIM` | 默认 `text-embedding-v4` / `1024` |
+| `LLM_PROVIDER` | `fake` / `openai` |
+| `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY` | OpenAI-compatible 生成模型及 Router/Grader/Rewrite 模型配置 |
+| `ROUTER_MODEL` / `ROUTER_BASE_URL` / `ROUTER_API_KEY` / `ROUTER_TIMEOUT_SECONDS` | 可选：给 Router/Grader/Rewrite 单独配置模型 |
+| `RETRIEVAL_MIN_SCORE` | 仅对 `rag` 生效的余弦相似度阈值；不配置即关闭 |
+| `GRADER_ENABLED` | 是否启用 Grader；默认 `false` |
+| `CATEGORY_FILTER_ENABLED` | 是否按 domain 过滤 `category`；默认 `false` |
+| `MAX_REWRITE_RETRIES` | 检索失败后最多 rewrite 重试次数，默认 `1` |
+| `BLOG_CATALOG_TTL_SECONDS` | `list_blog_posts` 目录缓存 TTL，默认 `300` |
+
+本地测试不需要真实密钥；生产环境通过环境变量或 Secret 注入，`.env` 不提交到 Git。监控凭据使用独立的 `.env.monitoring`（参考 `.env.monitoring.example`）。
+
+## 检索与评估
+
+`evals/retrieval_golden.jsonl` 包含 32 条 T0 样本，覆盖标题/章节事实、不可答问题、通用问题、问候、边界和越界路由样本，并包含独立的 `expected_domain` 字段。
+
+评估命令：
 
 ```bash
-# 单条检索 trace（只读，容器内）
-docker compose exec agent python scripts/trace_retrieval.py "Redis 怎么持久化？"
+# 单条检索 trace（只读）
+python scripts/trace_retrieval.py "Redis 怎么持久化？"
 
-# golden set 评估：hit@1/hit@k/recall@k/MRR/section 命中/分数分布
-# evals/ 不在镜像内，需临时挂载
-docker compose run --rm -e INDEX_NAME=blog_rag_v4 \
-  -v "$PWD/evals:/app/evals:ro" agent \
-  python scripts/eval_retrieval.py --backend redis
+# golden set 评估（memory / fake 模式用于本地；redis 用于真实索引）
+python scripts/eval_retrieval.py --backend memory --summary
 
-# 索引体检：orphan/dangling/stale chunk、doc hash、broken doc_id
-docker compose exec agent python scripts/audit_index.py --backend redis
+# 阈值扫描
+python scripts/eval_retrieval.py --backend memory --summary \
+  --scan-thresholds 0.45,0.50,0.55
+
+# 索引体检
+python scripts/audit_index.py --backend memory
 ```
 
-- `evals/retrieval_golden.jsonl`：32 条 T0 问题，覆盖当前已发布文章的标题/章节/精确关键词、不可答、通用问题，以及 greeting、boundary、out_of_scope 路由样本；新增独立 `expected_domain` 字段与本地 baseline 报告命令见 `evals/README.md`。
-- 2026-11-27 dense baseline（历史 20 题，memory 精确余弦 + 真实 `text-embedding-v4` 1024 维，top_k=6）：hit@1=hit@6=0.9375、recall@6=0.9375、MRR=0.9375、section_hit=1.0（13 题）；唯一 miss 是 13 字 hello,world。T0 32 题真实索引 baseline 与阈值扫描需在服务器上重新跑，不能沿用历史数字；暂不启用 BM25/rerank，待 T0-T4 指标决定。
-- Phase 2 已让 citation 带上 `section/snippet/anchor`，前端显示章节并深链到标题锚点；0.5.0 的 `blog_rag_v4`（含 `category TAG`）需在服务器全量重建后切换，旧 `blog_rag_v3` 保留回滚。
-- 0.5.0 评估新增：route accuracy、domain accuracy、cross-domain leakage、greeting bypass、false refusal/answer、no-answer accuracy；`--scan-thresholds` 可比较 rag recall 与 refuse 误答。验收目标：rag Recall@k 相对 v3 下降 ≤5%、refuse 误答≈0、无答案不产生 citation。
-- Phase 3：dense baseline 已达标，本轮不启用 BM25/hybrid/rerank；若新索引/语料增长后 eval 回退，只按 LlamaIndex 组件启用，**不写自研 BM25**。
-- trace/eval/audit 不是 HTTP 端点，不经 BFF，不写入服务日志；`--generate` 暂未实现。
-- 切换前可用 `--index-name blog_rag_v4` 对新建索引做只读 trace/eval/audit，确认后再改 `INDEX_NAME`。
+说明：
 
-## 入库
+- `eval_retrieval.py` 的离线 route 指标使用确定性 fallback router；线上 LLM Router 判断需用真实问题回归验证。
+- 检索仍为 dense vector；在已有 T0 评估中暂未启用 BM25/hybrid/rerank。
+- `trace_retrieval.py` 是只读本地工具，不暴露 HTTP 端点，不写入服务日志。
+
+## 观测与监控
+
+Agent 暴露内部 `/metrics`（不经过 nginx，不开放公网），包含：
+
+- `agent_requests_total`
+- `agent_request_errors_total`
+- `agent_request_duration_seconds`
+- `agent_first_token_seconds`
+- `agent_stage_duration_seconds`
+- `agent_retrieval_hits`
+- `agent_router_fallback_total`
+- `agent_no_answer_total`
+- `agent_grader_verdict_total`
+- `agent_rewrite_total`
+- `agent_citations_total`
+- `agent_llm_tokens_total`
+- `agent_llm_errors_total`
+
+结构化日志包括 `route`、`retrieval` 和 `timing`，不包含问题原文、回答、chunk 或 prompt。ECS 上可用独立 Compose 启动 Prometheus + Grafana：
 
 ```bash
-# 真实 Redis Vector（需要配置 REDIS_VECTOR_URL / VECTOR_BACKEND=redis）
-python -m app.rag.ingest --incremental
-python -m app.rag.ingest --full
+cp .env.monitoring.example .env.monitoring
+chmod 600 .env.monitoring
+# 填写监控专用变量后：
+./scripts/monitoring.sh up -d
 ```
 
-使用未筛选 `GET /posts?limit=N` 读取，逐条检查 `published !== false`；不调用带 tags/category 的列表。
-
-## Docker（内部）
+Grafana 与 Prometheus 只绑定 ECS loopback，通过 SSH 隧道查看：
 
 ```bash
-cd F:\AI-Tools\test\proj2\blog-agent
-copy .env.example .env
-# 修改 .env 中的 Redis 密码/内部 token/模型配置
-
-docker compose up -d --build redis-vector agent
-docker compose ps
-docker compose logs -f agent
+ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 user@your-ecs
 ```
 
-- `agent` / `redis-vector` 都不发布接口到 host。
-- `redis-vector` 必须验证 `MODULE LIST` / `FT._LIST`。
-- 本机没有 Docker，容器与真实 Redis 8 集成需要在服务器验证。
+## API 与设计文档
 
-## 当前限制
+- [SPEC.md](SPEC.md)：工程约束、功能要求、Agentic RAG 核心原则、数据模型和验收标准。
+- [API.md](API.md)：内部 `/v1/chat/stream`、SSE 事件、错误和 citation 契约。
+- [DEPLOY.md](DEPLOY.md)：Docker/Compose、Redis Vector、索引重建、监控与回滚。
+- [GLOSSARY.md](GLOSSARY.md)：项目领域术语。
 
-- 生产静态页 `html/js/chat-bot.js` 已通过 Java BFF 调用本 Agent；本次不接 Nuxt。
-- Java BFF 已接入并启用；本轮只改 Agent 聊天/SSE，不改 BFF 生产代码、前端和索引。
-- Embedding 已选型 DashScope `text-embedding-v4`（LlamaIndex OpenAI-compatible），真实 endpoint/key 由部署环境变量提供；LLM 使用 OpenAI-compatible provider，具体厂商/模型由 `LLM_*` 环境变量决定。
-- 真实 Redis Vector 集成未在本机执行，需在服务器验证 `MODULE LIST` / `FT._LIST`。
-- 短期会话上下文由 BFF 注入；Agent 不持久化会话，也没有跨会话长期记忆或摘要/compaction。
-- Phase 1/2 代码已实现：retrieval trace/eval/audit、结构化检索日志、历史问题正则收窄、citation `section/snippet/anchor`、heading 级切块与锚点、新索引 schema、Redis `ref_doc_id` 删除修复。
-- Agentic RAG Phase 0-5 代码已实现：统一 graph/stream 准备链、Router/domain、route 阈值、Grader + rewrite retry、category metadata/filter、short-query 开关与 route/domain 评估；新索引 `blog_rag_v4` 与真实 LLM grader/路由联调待服务器执行。
-- 部署待执行：`blog_rag_v4` 全量重建/切换、Agent 镜像、BFF jar、nginx 静态资源；旧索引仍可能含 `doc_id=None` 和 stale chunk。
-- 召回仍为 dense vector；BM25/hybrid/rerank 只在 Phase 3 eval 未达标时按 LlamaIndex 组件启用，当前不加。
-- 可观测性/性能预算仍待后续；trace/eval/audit 只在本地 CLI，不新增公开端点。
-- 不执行 Git 初始化/提交；由项目负责人完成。
+Agent 默认不直接对外暴露端口；生产环境由 Java BFF 负责认证、配额、会话 history 和对外 SSE。
 
-## 相关项目
+## 设计取舍
 
-- 博客：`F:\AI-Tools\test\proj2\blog-nginx`
-- 博客 API 契约：`blog-nginx/API.md`
-- 博客后端实现说明：`blog-nginx/BACKEND.md`
+- **模型决定是否检索**：retriever 绑定为工具，由模型返回的 `tool_calls` 决定进入 `ToolNode` 还是直接回答；`rule_route` 只在模型不可用或输出非法时兜底。
+- **Grader 不是 answer grader**：只过滤相关上下文，不引入额外的事实判定模型。
+- **检索策略集中**：top_k、阈值、category、short-query 预处理统一放在 `RetrievalPolicy`，避免 live/eval/trace 分叉。
+- **工具边界显式**：`RetrievedChunk` 仍然经过 `ToolNode` 的 `ToolMessage` JSON 边界，但编解码集中在单一 codec。
+- **流式与引用安全**：流式 marker 过滤、越界清理、无答案不产生 citation；模型漏写 marker 时从真实过滤后的 context 生成兜底 citation。
+- **观测不泄漏内容**：日志和 metrics 只保留枚举、计数和耗时，不记录用户问题、回答、chunk、prompt 或密钥。
+
+## 当前限制与后续方向
+
+- citation / stream policy 的进一步模块化（新增 stream policy module）仍在规划中；目前 citation 规则集中在 `app/graph/rag_run/citations.py`，流式循环仍在 `runner.py`。
+- 语义更强的 online LLM Router / Grader 评估与 requestId 全链路探针尚在完善。
+- 生产 Redis Vector 索引重建、真实 embedding/LLM 联调和监控 SLO 需在部署环境执行。
+- `scripts/trace_retrieval.py` 使用离线 fallback router，不代表线上真实模型路由结果。
