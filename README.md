@@ -38,38 +38,75 @@
 
 ## 架构
 
-```text
-                    ┌──────────────────────────────┐
-用户 / 博客前端 ──> │ Java BFF / 博客后端（外部）   │
-                    └──────────────┬───────────────┘
-                                   │ 内部 HTTP + SSE
-                                   ▼
-┌────────────────────────────────────────────────────────────┐
-│ blog-agent                                                  │
-│                                                            │
-│  FastAPI /v1/chat/stream                                   │
-│        │                                                   │
-│        ▼                                                   │
-│  AgentService（SSE framing / meta / done / error）          │
-│        │                                                   │
-│        ▼                                                   │
-│  RAGGraph（兼容 facade） → app/graph/rag_run/               │
-│     route → ToolNode → collect → grade → generate          │
-│       │             └─ rewrite → route（有界重试）           │
-│       └─ direct / refuse（不检索）                          │
-│        │                                                   │
-│        ├── AgentModel（LangChain / Fake / Fallback）        │
-│        ├── RetrievalPolicy（category / threshold / top_k）  │
-│        ├── Tool codec（RetrievedChunk ↔ ToolMessage）       │
-│        ├── CitationPolicy（marker / citation / fallback）   │
-│        └── metrics.py（Prometheus counters / histograms）   │
-│                                                            │
-│  LlamaIndex RedisVectorStore ◀── Redis 8 Vector（独立实例）  │
-└──────────────────────┬─────────────────────────────────────┘
-                       │
-                       ├── 博客公开 API（入库 / 文章目录）
-                       └── LLM / Embedding provider
+```mermaid
+flowchart TB
+    User["用户 / 博客前端"]
+    BFF["Java BFF / 博客后端<br/>认证 · 配额 · history · SSE 转发"]
+
+    subgraph Agent ["blog-agent 内部服务（无公网端口）"]
+        API["FastAPI<br/>/v1/chat/stream · /metrics"]
+        Service["AgentService<br/>SSE meta / done / error"]
+        Facade["RAGGraph<br/>兼容 facade"]
+        Metrics["metrics.py<br/>Prometheus counters / histograms"]
+
+        subgraph RAGRun ["app/graph/rag_run"]
+            Route["Router<br/>ChatOpenAI.bind_tools"]
+            Tools["ToolNode<br/>retrieve / list / decline"]
+            Collect["collect_contexts<br/>tool codec decode"]
+            Grade["Grader<br/>with_structured_output"]
+            Rewrite["rewrite_question<br/>bounded retry"]
+            Generate["Generate / citations / guardrail"]
+        end
+
+        Model["AgentModel<br/>LangChain / Fake / Fallback"]
+        Policy["RetrievalPolicy<br/>top_k / threshold / category"]
+        Citation["CitationPolicy<br/>markers / fallback citations"]
+        Catalog["PostCatalog<br/>TTL cache"]
+        Llama["LlamaIndex<br/>RedisVectorStore + retriever"]
+    end
+
+    subgraph Infra ["ECS Docker Compose"]
+        Redis["Redis 8 Vector<br/>独立 redis-vector"]
+        Prom["Prometheus"]
+        Graf["Grafana"]
+        NodeExp["node-exporter"]
+        RedisExp["redis-exporter"]
+    end
+
+    BlogAPI["博客公开 API"]
+    LLM["LLM / Embedding provider"]
+
+    User --> BFF
+    BFF -->|内部 HTTP + SSE| API
+    API --> Service
+    Service --> Facade
+    Service --> Metrics
+    Facade --> Route
+    Facade --> Model
+    Facade --> Citation
+
+    Route -->|tool_calls| Tools
+    Route -->|direct / refuse| Generate
+    Tools --> Collect --> Grade
+    Grade -->|relevant| Generate
+    Grade -->|irrelevant / retry budget| Rewrite
+    Rewrite --> Route
+
+    Tools --> Policy
+    Tools --> Catalog
+    Policy --> Llama
+    Llama -->|vector query| Redis
+    Catalog -->|public posts| BlogAPI
+    Model --> LLM
+
+    Prom -->|scrape /metrics| API
+    Prom --> NodeExp
+    Prom --> RedisExp
+    Graf --> Prom
+    RedisExp --> Redis
 ```
+
+> GitHub 原生支持 Mermaid，直接在 README 页面渲染；不需要额外的图片构建流程。
 
 ### 请求执行链
 
@@ -318,3 +355,7 @@ Agent 默认不直接对外暴露端口；生产环境由 Java BFF 负责认证�
 - 语义更强的 online LLM Router / Grader 评估与 requestId 全链路探针尚在完善。
 - 生产 Redis Vector 索引重建、真实 embedding/LLM 联调和监控 SLO 需在部署环境执行。
 - `scripts/trace_retrieval.py` 使用离线 fallback router，不代表线上真实模型路由结果。
+
+## License
+
+本项目采用 [MIT License](LICENSE)。
