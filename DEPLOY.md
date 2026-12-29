@@ -76,7 +76,8 @@ agent ── blog-assistant-net ──> Java backend (BFF)
 ## 4. 本地开发
 
 ```bash
-cd F:\AI-Tools\test\proj2\blog-agent
+git clone https://github.com/RengeTTT/blog-agent.git
+cd blog-agent
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt -r requirements-dev.txt

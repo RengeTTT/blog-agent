@@ -13,7 +13,7 @@
 
 ### 2.1 本阶段包含
 
-- 独立的 Python RAG Agent 项目，位于 `F:\AI-Tools\test\proj2\blog-agent`。
+- 独立的 Python RAG Agent 项目 `blog-agent`（仓库地址见 README）。
 - FastAPI 服务、LangGraph 编排、LlamaIndex 索引/检索、Redis 8 Vector 存储。
 - 博客公开文章的入库、增量更新和引用生成。
 - 内部 SSE 接口、健康检查和测试。
