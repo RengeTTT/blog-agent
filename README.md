@@ -8,7 +8,7 @@
 
 - **LangGraph 官方 Agentic RAG 拓扑**
   - `ChatOpenAI.bind_tools` 由模型决定是否检索，不依赖关键词硬编码路由；
-  - `ToolNode` 执行 `retrieve_blog_posts` / `list_blog_posts` / `decline_question`；
+  - `ToolNode` 执行 `retrieve_blog_posts` / `list_blog_posts`，`decline_question` 在路由阶段触发固定拒答；
   - 条件边处理 `rag` / `direct` / `refuse` 分支；
   - `with_structured_output` Grader 做文档相关性评估；
   - 受控 `rewrite → route` 重试循环，超过预算返回固定无答案。
@@ -38,75 +38,9 @@
 
 ## 架构
 
-```mermaid
-flowchart TB
-    User["用户 / 博客前端"]
-    BFF["Java BFF / 博客后端<br/>认证 · 配额 · history · SSE 转发"]
+![blog-agent 运行时架构](docs/architecture.svg)
 
-    subgraph Agent ["blog-agent 内部服务（无公网端口）"]
-        API["FastAPI<br/>/v1/chat/stream · /metrics"]
-        Service["AgentService<br/>SSE meta / done / error"]
-        Facade["RAGGraph<br/>兼容 facade"]
-        Metrics["metrics.py<br/>Prometheus counters / histograms"]
-
-        subgraph RAGRun ["app/graph/rag_run"]
-            Route["Router<br/>ChatOpenAI.bind_tools"]
-            Tools["ToolNode<br/>retrieve / list / decline"]
-            Collect["collect_contexts<br/>tool codec decode"]
-            Grade["Grader<br/>with_structured_output"]
-            Rewrite["rewrite_question<br/>bounded retry"]
-            Generate["Generate / citations / guardrail"]
-        end
-
-        Model["AgentModel<br/>LangChain / Fake / Fallback"]
-        Policy["RetrievalPolicy<br/>top_k / threshold / category"]
-        Citation["CitationPolicy<br/>markers / fallback citations"]
-        Catalog["PostCatalog<br/>TTL cache"]
-        Llama["LlamaIndex<br/>RedisVectorStore + retriever"]
-    end
-
-    subgraph Infra ["ECS Docker Compose"]
-        Redis["Redis 8 Vector<br/>独立 redis-vector"]
-        Prom["Prometheus"]
-        Graf["Grafana"]
-        NodeExp["node-exporter"]
-        RedisExp["redis-exporter"]
-    end
-
-    BlogAPI["博客公开 API"]
-    LLM["LLM / Embedding provider"]
-
-    User --> BFF
-    BFF -->|内部 HTTP + SSE| API
-    API --> Service
-    Service --> Facade
-    Service --> Metrics
-    Facade --> Route
-    Facade --> Model
-    Facade --> Citation
-
-    Route -->|tool_calls| Tools
-    Route -->|direct / refuse| Generate
-    Tools --> Collect --> Grade
-    Grade -->|relevant| Generate
-    Grade -->|irrelevant / retry budget| Rewrite
-    Rewrite --> Route
-
-    Tools --> Policy
-    Tools --> Catalog
-    Policy --> Llama
-    Llama -->|vector query| Redis
-    Catalog -->|public posts| BlogAPI
-    Model --> LLM
-
-    Prom -->|scrape /metrics| API
-    Prom --> NodeExp
-    Prom --> RedisExp
-    Graf --> Prom
-    RedisExp --> Redis
-```
-
-> GitHub 原生支持 Mermaid，直接在 README 页面渲染；不需要额外的图片构建流程。
+> 架构图由 [Archify](https://archify.si) 生成，README 直接嵌入静态 SVG [`docs/architecture.svg`](docs/architecture.svg)；交互式 HTML 版本 [`docs/architecture.html`](docs/architecture.html) 可在本地打开。
 
 ### 请求执行链
 
@@ -162,6 +96,9 @@ blog-agent/
 │   ├── rag/                    # 切块、索引体检、检索评估
 │   ├── schemas/                # Pydantic / dataclass schemas
 │   └── gunicorn_conf.py        # Gunicorn + multiprocess metrics 生命周期
+├── docs/
+│   ├── architecture.svg        # README 架构图（Archify 导出）
+│   └── architecture.html       # 交互式架构图
 ├── evals/
 │   ├── retrieval_golden.jsonl  # 32 条 T0 golden set
 │   └── README.md
