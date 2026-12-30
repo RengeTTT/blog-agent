@@ -8,3 +8,13 @@ __pycache__
 !.env.example
 models
 *.log
+.git
+.github
+.archify
+.idea
+.vscode
+docs
+tests
+evals
+*.md
+docker-compose*.yml
