@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Existing GHCR tag to deploy (rollback); empty builds current commit"
+        description: "Existing image tag to deploy (rollback); empty builds current commit"
         required: false
         type: string
 
@@ -18,8 +18,6 @@ concurrency:
   group: blog-agent-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  IMAGE_NAME: ghcr.io/rengettt/blog-agent
 
 jobs:
   test:
@@ -52,7 +50,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,13 +57,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GHCR
+      - name: Log in to container registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: ${{ secrets.REGISTRY_HOST }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
 
       - name: Build image for pull request
         if: github.event_name == 'pull_request'
@@ -74,7 +71,7 @@ jobs:
         with:
           context: .
           push: false
-          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          tags: blog-agent:ci
           cache-from: type=gha
           build-args: |
             PIP_INDEX_URL=https://pypi.org/simple
@@ -86,7 +83,7 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          tags: ${{ secrets.REGISTRY_IMAGE }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
@@ -114,8 +111,10 @@ jobs:
           ECS_USER: ${{ secrets.ECS_USER }}
           ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
           ECS_KNOWN_HOSTS: ${{ secrets.ECS_KNOWN_HOSTS }}
-          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME || 'RengeTTT' }}
-          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          REGISTRY_IMAGE: ${{ secrets.REGISTRY_IMAGE }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
           REQUESTED_TAG: ${{ github.event.inputs.image_tag }}
         run: |
           set -euo pipefail
@@ -128,7 +127,7 @@ jobs:
               ;;
           esac
 
-          for name in ECS_HOST ECS_USER ECS_SSH_KEY ECS_KNOWN_HOSTS GHCR_PULL_TOKEN; do
+          for name in ECS_HOST ECS_USER ECS_SSH_KEY ECS_KNOWN_HOSTS REGISTRY_HOST REGISTRY_IMAGE REGISTRY_USERNAME REGISTRY_PASSWORD; do
             if [ -z "${!name:-}" ]; then
               echo "Missing required secret: $name" >&2
               exit 1
@@ -166,9 +165,9 @@ jobs:
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
           )
 
-          printf '%s' "$GHCR_PULL_TOKEN" | ssh "${SSH_OPTS[@]}" \
+          printf '%s' "$REGISTRY_PASSWORD" | ssh "${SSH_OPTS[@]}" \
             "$ECS_USER@$ECS_HOST" \
-            "docker login ghcr.io -u '$GHCR_USERNAME' --password-stdin"
+            "docker login '$REGISTRY_HOST' -u '$REGISTRY_USERNAME' --password-stdin"
 
           scp -i "$HOME/.ssh/id_ed25519" -P "$ECS_PORT" \
             -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -176,7 +175,7 @@ jobs:
             docker-compose.yml \
             "$ECS_USER@$ECS_HOST:/root/blog-project/blog-agent/docker-compose.yml"
 
-          IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
+          IMAGE="${REGISTRY_IMAGE}:${IMAGE_TAG}"
           echo "Deploying ${IMAGE} to ${ECS_HOST}"
           ssh "${SSH_OPTS[@]}" "$ECS_USER@$ECS_HOST" \
             "bash -s -- '${IMAGE}'" <<'REMOTE'
@@ -188,7 +187,7 @@ jobs:
           PREVIOUS="$(docker inspect --format '{{.Config.Image}}' blog-agent 2>/dev/null || true)"
           echo "previous_image=${PREVIOUS:-none} next_image=${IMAGE}"
 
-          docker compose pull agent
+          timeout 600 docker compose pull agent
           docker compose up -d --no-deps --no-build agent
 
           ready=0
