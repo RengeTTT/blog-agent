@@ -5,11 +5,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      image_tag:
-        description: "Existing image tag to deploy (rollback); empty builds current commit"
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -17,7 +12,6 @@ permissions:
 concurrency:
   group: blog-agent-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 
 jobs:
   test:
@@ -46,10 +40,8 @@ jobs:
 
   build:
     needs: test
-    if: github.event_name != 'workflow_dispatch' || !github.event.inputs.image_tag
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -57,35 +49,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to container registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ secrets.REGISTRY_HOST }}
-          username: ${{ secrets.REGISTRY_USERNAME }}
-          password: ${{ secrets.REGISTRY_PASSWORD }}
-
-      - name: Build image for pull request
-        if: github.event_name == 'pull_request'
+      - name: Validate Docker build
         uses: docker/build-push-action@v6
         with:
           context: .
           push: false
           tags: blog-agent:ci
           cache-from: type=gha
-          build-args: |
-            PIP_INDEX_URL=https://pypi.org/simple
-            UV_INDEX_URL=https://pypi.org/simple
-
-      - name: Build and push image
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ secrets.REGISTRY_IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           build-args: |
             PIP_INDEX_URL=https://pypi.org/simple
             UV_INDEX_URL=https://pypi.org/simple
@@ -99,7 +69,7 @@ jobs:
       (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -111,23 +81,10 @@ jobs:
           ECS_USER: ${{ secrets.ECS_USER }}
           ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
           ECS_KNOWN_HOSTS: ${{ secrets.ECS_KNOWN_HOSTS }}
-          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
-          REGISTRY_IMAGE: ${{ secrets.REGISTRY_IMAGE }}
-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
-          REQUESTED_TAG: ${{ github.event.inputs.image_tag }}
         run: |
           set -euo pipefail
 
-          IMAGE_TAG="${REQUESTED_TAG:-${GITHUB_SHA}}"
-          case "$IMAGE_TAG" in
-            ''|*[!A-Za-z0-9._-]*)
-              echo "Invalid image tag: $IMAGE_TAG" >&2
-              exit 1
-              ;;
-          esac
-
-          for name in ECS_HOST ECS_USER ECS_SSH_KEY ECS_KNOWN_HOSTS REGISTRY_HOST REGISTRY_IMAGE REGISTRY_USERNAME REGISTRY_PASSWORD; do
+          for name in ECS_HOST ECS_USER ECS_SSH_KEY ECS_KNOWN_HOSTS; do
             if [ -z "${!name:-}" ]; then
               echo "Missing required secret: $name" >&2
               exit 1
@@ -165,30 +122,30 @@ jobs:
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts"
           )
 
-          printf '%s' "$REGISTRY_PASSWORD" | ssh "${SSH_OPTS[@]}" \
-            "$ECS_USER@$ECS_HOST" \
-            "docker login '$REGISTRY_HOST' -u '$REGISTRY_USERNAME' --password-stdin"
-
-          scp -i "$HOME/.ssh/id_ed25519" -P "$ECS_PORT" \
-            -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+          echo "Syncing source to ${ECS_HOST}"
+          tar -czf - \
+            Dockerfile \
             docker-compose.yml \
-            "$ECS_USER@$ECS_HOST:/root/blog-project/blog-agent/docker-compose.yml"
+            .dockerignore \
+            pyproject.toml \
+            requirements.txt \
+            requirements-prod.txt \
+            app \
+            scripts \
+            | ssh "${SSH_OPTS[@]}" "$ECS_USER@$ECS_HOST" \
+              "cd /root/blog-project/blog-agent && tar -xzf -"
 
-          IMAGE="${REGISTRY_IMAGE}:${IMAGE_TAG}"
-          echo "Deploying ${IMAGE} to ${ECS_HOST}"
-          ssh "${SSH_OPTS[@]}" "$ECS_USER@$ECS_HOST" \
-            "bash -s -- '${IMAGE}'" <<'REMOTE'
+          echo "Building and deploying on ${ECS_HOST}"
+          ssh "${SSH_OPTS[@]}" "$ECS_USER@$ECS_HOST" "bash -s" <<'REMOTE'
           set -euo pipefail
-          IMAGE="$1"
           cd /root/blog-project/blog-agent
-          export AGENT_IMAGE="$IMAGE"
 
-          PREVIOUS="$(docker inspect --format '{{.Config.Image}}' blog-agent 2>/dev/null || true)"
-          echo "previous_image=${PREVIOUS:-none} next_image=${IMAGE}"
+          if docker image inspect blog-agent:local >/dev/null 2>&1; then
+            docker tag blog-agent:local blog-agent:previous
+          fi
 
-          timeout 600 docker compose pull agent
-          docker compose up -d --no-deps --no-build agent
+          timeout 1200 docker compose build agent
+          timeout 120 docker compose up -d --no-deps --no-build agent
 
           ready=0
           for _ in $(seq 1 30); do
@@ -204,9 +161,14 @@ jobs:
           if [ "$ready" -ne 1 ]; then
             echo "Agent did not become ready; recent logs:" >&2
             docker compose logs --tail=100 agent >&2 || true
+            if docker image inspect blog-agent:previous >/dev/null 2>&1; then
+              echo "Rolling back to blog-agent:previous" >&2
+              docker tag blog-agent:previous blog-agent:local
+              docker compose up -d --no-deps --no-build agent || true
+            fi
             exit 1
           fi
 
           docker compose ps agent
-          echo "Agent ready: ${IMAGE}"
+          echo "Agent ready"
           REMOTE

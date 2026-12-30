@@ -1,12 +1,17 @@
 FROM python:3.12-slim AS build
 ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_TRUSTED_HOST=
 ARG UV_INDEX_URL=https://pypi.org/simple
 WORKDIR /app
 ENV PIP_NO_CACHE_DIR=1
 ENV UV_INDEX_URL=${UV_INDEX_URL}
 COPY requirements.txt requirements-prod.txt ./
 
-RUN pip install uv -i "$PIP_INDEX_URL" \
+RUN if [ -n "$PIP_TRUSTED_HOST" ]; then \
+        pip install uv -i "$PIP_INDEX_URL" --trusted-host "$PIP_TRUSTED_HOST"; \
+    else \
+        pip install uv -i "$PIP_INDEX_URL"; \
+    fi \
     && uv pip install --system --no-cache \
         --prefix=/install \
         -r requirements.txt -r requirements-prod.txt
