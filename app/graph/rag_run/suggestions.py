@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 
 MAX_SUGGESTIONS = 3
@@ -40,3 +41,48 @@ def normalize_suggestions(values: object) -> list[str]:
             break
 
     return result if len(result) >= MIN_SUGGESTIONS else []
+
+
+def _json_suggestions(text: str) -> list | None:
+    candidates: list[str] = []
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.S | re.I)
+    if fenced:
+        candidates.append(fenced.group(1).strip())
+    candidates.append(text)
+
+    for opening, closing in (("{", "}"), ("[", "]")):
+        start = text.find(opening)
+        end = text.rfind(closing)
+        if start != -1 and end > start:
+            candidates.append(text[start:end + 1])
+
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            parsed = parsed.get("suggestions")
+        if isinstance(parsed, list):
+            return parsed
+    return None
+
+
+def parse_suggestions(content: object) -> list[str]:
+    """Parse a model reply that should contain a JSON suggestions array."""
+    text = str(content or "").strip()
+    if not text:
+        return []
+
+    values = _json_suggestions(text)
+    if values is None:
+        values = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip()
+            and not line.strip().startswith("```")
+            and not line.strip().startswith("{")
+        ]
+    return normalize_suggestions(values)

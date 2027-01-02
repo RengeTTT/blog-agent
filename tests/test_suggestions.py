@@ -1,6 +1,7 @@
 from app.graph.rag_run.suggestions import (
     MAX_SUGGESTION_CHARS,
     normalize_suggestions,
+    parse_suggestions,
 )
 
 
@@ -39,3 +40,21 @@ def test_normalize_suggestions_collapses_whitespace():
     )
 
     assert result == ["能再 详细说明一下吗？", "还有 哪些文章？"]
+
+
+def test_parse_suggestions_accepts_json_and_code_fences():
+    assert parse_suggestions(
+        '{"suggestions":["问题1","问题2","问题3"]}'
+    ) == ["问题1", "问题2", "问题3"]
+    assert parse_suggestions(
+        '```json\n{"suggestions":["问题1","问题2"]}\n```'
+    ) == ["问题1", "问题2"]
+    assert parse_suggestions(
+        '说明文字\n["问题1","问题2"]'
+    ) == ["问题1", "问题2"]
+
+
+def test_parse_suggestions_falls_back_to_lines():
+    assert parse_suggestions(
+        "1. 问题一\n2. 问题二\n3. 问题三"
+    ) == ["问题一", "问题二", "问题三"]

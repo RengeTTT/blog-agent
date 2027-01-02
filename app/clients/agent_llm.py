@@ -25,15 +25,6 @@ class GradeBatch(BaseModel):
     )
 
 
-class SuggestionBatch(BaseModel):
-    """Follow-up questions inferred after an assistant answer."""
-
-    suggestions: list[str] = Field(
-        default_factory=list,
-        description="Two or three short follow-up questions in the user's language.",
-    )
-
-
 class AgentModel(Protocol):
     """Framework-backed routing/grading model; production uses ChatOpenAI."""
 
@@ -224,7 +215,6 @@ class LangChainAgentModel:
         self._bound_tools: dict[tuple, Any] = {}
         self._grader: Any = None
         self._suggestion_model: Any = None
-        self._suggestion_runner: Any = None
 
     def ready(self) -> bool:
         return bool(self._api_key)
@@ -321,7 +311,7 @@ class LangChainAgentModel:
     def suggest(self, question: str, answer: str) -> list[str]:
         from app.graph.rag_run.suggestions import (
             SUGGESTION_SYSTEM_PROMPT,
-            normalize_suggestions,
+            parse_suggestions,
         )
 
         question = str(question or "").strip()
@@ -330,7 +320,7 @@ class LangChainAgentModel:
             return []
 
         try:
-            if self._suggestion_runner is None:
+            if self._suggestion_model is None:
                 from langchain_openai import ChatOpenAI
 
                 timeout = (
@@ -346,31 +336,29 @@ class LangChainAgentModel:
                     timeout=min(float(timeout), 10.0),
                     max_retries=0,
                 )
-                self._suggestion_runner = (
-                    self._suggestion_model.with_structured_output(SuggestionBatch)
-                )
             messages = [
                 SystemMessage(content=SUGGESTION_SYSTEM_PROMPT),
                 HumanMessage(
                     content=(
                         f"用户问题：{question}\n\n"
                         f"助手回答：{answer}\n\n"
-                        "请生成 2-3 个后续追问。"
+                        "请生成 2-3 个后续追问，只输出 JSON："
+                        '{"suggestions":["问题1","问题2","问题3"]}'
                     )
                 ),
             ]
-            result = self._suggestion_runner.invoke(messages)
+            result = self._suggestion_model.invoke(messages)
         except Exception as exc:
             logger.info("agent suggestions unavailable error=%s", type(exc).__name__)
             return []
 
-        if isinstance(result, SuggestionBatch):
-            raw = result.suggestions
-        elif isinstance(result, dict):
-            raw = result.get("suggestions")
-        else:
-            raw = getattr(result, "suggestions", None)
-        return normalize_suggestions(raw)
+        content = getattr(result, "content", "")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        return parse_suggestions(content)
 
 
 def build_agent_model(settings: Settings, llm: Any) -> AgentModel:

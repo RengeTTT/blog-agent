@@ -114,7 +114,7 @@ blog-agent/
 │   ├── smoke.py                # SSE 冒烟
 │   ├── demo.py                 # 本地演示
 │   └── monitoring.sh           # 监控 Compose 封装
-├── tests/                      # 169 个单元测试
+├── tests/                      # 171 个单元测试
 ├── docker-compose.yml          # Agent + Redis Vector
 ├── docker-compose.monitoring.yml
 ├── Dockerfile
@@ -182,7 +182,7 @@ python -m pytest -q
 当前测试数量：
 
 ```text
-169 passed
+171 passed
 ```
 
 测试覆盖切块、入库、路由、ToolNode、Grader/retry、阈值与 category 过滤、citation marker、SSE 契约、Redis repository、post catalog 缓存、metrics、gunicorn 多进程配置、检索评估等。

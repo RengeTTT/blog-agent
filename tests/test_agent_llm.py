@@ -8,7 +8,6 @@ from app.clients.agent_llm import (
     FakeAgentModel,
     GradeBatch,
     LangChainAgentModel,
-    SuggestionBatch,
     build_agent_model,
 )
 from app.clients.llm import FakeLLM
@@ -141,21 +140,21 @@ def test_fake_agent_model_and_builder():
     assert len(model.suggest("hello", "你好")) == 3
 
 
-def test_langchain_agent_model_suggest_uses_structured_output(fake_chat):
+def test_langchain_agent_model_suggest_parses_json_response(fake_chat):
     model = LangChainAgentModel(_settings())
 
     assert model.suggest("问题", "回答") == []
     fake = fake_chat.instances[-1]
-    assert fake.schema is SuggestionBatch
     assert fake.kwargs["model"] == "test-model"
     assert fake.kwargs["temperature"] == 0.3
     assert fake.kwargs["timeout"] == 10
+    assert fake.structured_calls == 0
 
-    fake.response = SuggestionBatch(
-        suggestions=["问题1", "问题2", "问题3", "问题4"]
+    fake.response = AIMessage(
+        content='{"suggestions":["问题1","问题2","问题3","问题4"]}'
     )
     assert model.suggest("问题", "回答") == ["问题1", "问题2", "问题3"]
-    assert fake.structured_calls == 1
+    assert fake.structured_calls == 0
 
 
 def test_langchain_agent_model_suggest_failure_returns_empty(fake_chat):
