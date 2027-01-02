@@ -64,6 +64,8 @@ def build_retriever_tool(policy: RetrievalPolicy) -> BaseTool:
         name=_RETRIEVE_TOOL_NAME,
         description=(
             "检索 RengeTTT 博客已发布文章。用于回答文章内容、事实、观点、代码和作者经历；"
+            "凡是 mysql/redis/leetcode 等技术主题、代码、配置、学习笔记问题，以及用户要求基于"
+            "博客/网站/文章/知识库回答的问题，都必须调用本工具检索，不要凭记忆直接回答；"
             "输入独立检索 query 和可选技术领域 domain。"
         ),
         args_schema=RetrieveToolInput,
