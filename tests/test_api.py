@@ -139,8 +139,11 @@ def test_chat_stream_event_order_with_usage():
     token_pos = max(index for index, event in enumerate(events) if event == "token")
     assert events.index("citation") > token_pos
     assert events.index("usage") > events.index("citation")
-    assert events.index("usage") < events.index("done")
+    assert events.index("suggestion") > events.index("usage")
+    assert events.index("suggestion") < events.index("done")
+    assert events.index("done") == len(events) - 1
     assert '"totalTokens":16' in body
+    assert '"suggestions":[' in body
 
 
 def test_chat_requires_json_content_type(client):

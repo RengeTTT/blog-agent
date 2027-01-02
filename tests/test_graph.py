@@ -85,11 +85,20 @@ def test_stream_answer_runs_full_pipeline():
     assert kinds[0] == "status"
     assert "token" in kinds
     assert "citation" in kinds
-    assert kinds[-1] == "usage"
+    assert "usage" in kinds
+    assert kinds[-1] == "suggestion"
     token_pos = max(index for index, kind in enumerate(kinds) if kind == "token")
     citation_pos = kinds.index("citation")
+    usage_pos = kinds.index("usage")
+    suggestion_pos = kinds.index("suggestion")
     assert citation_pos > token_pos
-    assert events[-1].data["totalTokens"] == 12
+    assert usage_pos > citation_pos
+    assert suggestion_pos > usage_pos
+    usage_event = next(event for event in events if event.kind == "usage")
+    assert usage_event.data["totalTokens"] == 12
+    suggestions = events[-1].data["suggestions"]
+    assert 2 <= len(suggestions) <= 3
+    assert all(isinstance(item, str) and item.strip() for item in suggestions)
     assert "回答[1]" in "".join(
         event.data["text"] for event in events if event.kind == "token"
     )
@@ -129,6 +138,49 @@ def test_stream_answer_guardrail_emits_fallback_tokens():
     assert "token" in kinds
     assert "citation" not in kinds
     assert "这个问题暂时无法回答" in answer
+
+
+def test_stream_answer_suggests_followups_for_direct_and_no_answer():
+    class _NoSuggestLLM(FakeLLM):
+        def suggest(self, question, answer):
+            return ["还有哪些相关文章？", "能再举个例子吗？"]
+
+    direct_events = list(build_graph(_GeneralLLM()).stream_answer("你好"))
+    direct_kinds = [event.kind for event in direct_events]
+    assert direct_kinds[-1] == "suggestion"
+    assert 2 <= len(direct_events[-1].data["suggestions"]) <= 3
+
+    no_answer_events = list(
+        build_graph(_NoSuggestLLM()).stream_answer("今天北京天气怎么样？")
+    )
+    no_answer_kinds = [event.kind for event in no_answer_events]
+    assert no_answer_kinds[-1] == "suggestion"
+    assert no_answer_events[-1].data["suggestions"] == [
+        "还有哪些相关文章？",
+        "能再举个例子吗？",
+    ]
+
+
+def test_stream_answer_suggestion_failure_does_not_break_stream():
+    class _BrokenSuggestModel(FakeAgentModel):
+        def suggest(self, question, answer):
+            raise RuntimeError("suggest unavailable")
+
+    vectors, _ = build_vectors()
+    llm = FakeLLM()
+    graph = RAGGraph(
+        vectors,
+        llm,
+        top_k=4,
+        max_context_chunks=4,
+        agent_model=_BrokenSuggestModel(llm),
+    )
+    events = list(graph.stream_answer("这个博客用什么部署？"))
+    kinds = [event.kind for event in events]
+
+    assert "token" in kinds
+    assert "citation" in kinds
+    assert "suggestion" not in kinds
 
 class _HistoryLLM(FakeLLM):
     def __init__(self):

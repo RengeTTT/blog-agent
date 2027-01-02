@@ -18,9 +18,10 @@
   - 文章按 heading section 切块，保留 `section` / `anchor`；
   - 独立的 `RetrievalPolicy` 统一 top_k、余弦阈值、category 过滤和 short-query 预处理。
 - **引用与流式输出**
-  - SSE 事件顺序：`meta → status? → token* → citation* → usage? → done`；
+  - SSE 事件顺序：`meta → status? → token* → citation* → usage? → suggestion? → done`；
   - citation 只来自实际检索并过滤后的上下文；
   - 支持 `[n]` 标记、越界 marker 过滤，以及模型漏写 marker 时的上下文引用兜底；
+  - 正常回答结束后额外生成 2-3 条可选追问（`suggestion` 事件），由前端展示为可点击的下一句用户消息；
   - 生成 provider 支持 `reasoning_content`、usage 和流式回退。
 - **可评估的 RAG**
   - 32 条 T0 golden set；
@@ -90,6 +91,7 @@ blog-agent/
 │   │       ├── codec.py        # ToolMessage 编解码
 │   │       ├── catalog.py      # PostCatalog TTL 缓存
 │   │       ├── citations.py    # citation / marker policy
+│   │       ├── suggestions.py  # 推荐追问 prompt 与清洗
 │   │       └── runner.py       # RAGGraph 编排
 │   ├── repositories/           # Blog API / Redis Vector 适配
 │   ├── services/               # 入库、AgentService
@@ -112,7 +114,7 @@ blog-agent/
 │   ├── smoke.py                # SSE 冒烟
 │   ├── demo.py                 # 本地演示
 │   └── monitoring.sh           # 监控 Compose 封装
-├── tests/                      # 161 个单元测试
+├── tests/                      # 169 个单元测试
 ├── docker-compose.yml          # Agent + Redis Vector
 ├── docker-compose.monitoring.yml
 ├── Dockerfile
@@ -180,7 +182,7 @@ python -m pytest -q
 当前测试数量：
 
 ```text
-161 passed
+169 passed
 ```
 
 测试覆盖切块、入库、路由、ToolNode、Grader/retry、阈值与 category 过滤、citation marker、SSE 契约、Redis repository、post catalog 缓存、metrics、gunicorn 多进程配置、检索评估等。

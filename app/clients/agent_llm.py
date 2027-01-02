@@ -25,6 +25,15 @@ class GradeBatch(BaseModel):
     )
 
 
+class SuggestionBatch(BaseModel):
+    """Follow-up questions inferred after an assistant answer."""
+
+    suggestions: list[str] = Field(
+        default_factory=list,
+        description="Two or three short follow-up questions in the user's language.",
+    )
+
+
 class AgentModel(Protocol):
     """Framework-backed routing/grading model; production uses ChatOpenAI."""
 
@@ -39,6 +48,9 @@ class AgentModel(Protocol):
         ...
 
     def rewrite(self, question: str, history: list[HistoryTurn]) -> str:
+        ...
+
+    def suggest(self, question: str, answer: str) -> list[str]:
         ...
 
     def ready(self) -> bool:
@@ -170,6 +182,23 @@ class FakeAgentModel:
                 return question
         return question
 
+    def suggest(self, question: str, answer: str) -> list[str]:
+        from app.graph.rag_run.suggestions import normalize_suggestions
+
+        suggest = getattr(self.llm, "suggest", None)
+        if callable(suggest):
+            try:
+                return normalize_suggestions(suggest(question, answer))
+            except Exception:
+                return []
+        return normalize_suggestions(
+            [
+                "能再详细解释一下吗？",
+                "这个方案有什么注意事项？",
+                "还有哪些相关文章？",
+            ]
+        )
+
 
 class LangChainAgentModel:
     """LangGraph/LangChain-native router, grader and query rewriter."""
@@ -194,6 +223,8 @@ class LangChainAgentModel:
         )
         self._bound_tools: dict[tuple, Any] = {}
         self._grader: Any = None
+        self._suggestion_model: Any = None
+        self._suggestion_runner: Any = None
 
     def ready(self) -> bool:
         return bool(self._api_key)
@@ -286,6 +317,60 @@ class LangChainAgentModel:
         except Exception as exc:
             logger.info("agent rewrite unavailable error=%s", type(exc).__name__)
             return question
+
+    def suggest(self, question: str, answer: str) -> list[str]:
+        from app.graph.rag_run.suggestions import (
+            SUGGESTION_SYSTEM_PROMPT,
+            normalize_suggestions,
+        )
+
+        question = str(question or "").strip()
+        answer = str(answer or "").strip()
+        if not question or not answer:
+            return []
+
+        try:
+            if self._suggestion_runner is None:
+                from langchain_openai import ChatOpenAI
+
+                timeout = (
+                    self.settings.router_timeout_seconds
+                    if self.settings.router_timeout_seconds is not None
+                    else self.settings.llm_timeout_seconds
+                )
+                self._suggestion_model = ChatOpenAI(
+                    base_url=self.settings.router_base_url or self.settings.llm_base_url,
+                    api_key=self._api_key or "missing",
+                    model=self.settings.router_model or self.settings.llm_model,
+                    temperature=0.3,
+                    timeout=min(float(timeout), 10.0),
+                    max_retries=0,
+                )
+                self._suggestion_runner = (
+                    self._suggestion_model.with_structured_output(SuggestionBatch)
+                )
+            messages = [
+                SystemMessage(content=SUGGESTION_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=(
+                        f"用户问题：{question}\n\n"
+                        f"助手回答：{answer}\n\n"
+                        "请生成 2-3 个后续追问。"
+                    )
+                ),
+            ]
+            result = self._suggestion_runner.invoke(messages)
+        except Exception as exc:
+            logger.info("agent suggestions unavailable error=%s", type(exc).__name__)
+            return []
+
+        if isinstance(result, SuggestionBatch):
+            raw = result.suggestions
+        elif isinstance(result, dict):
+            raw = result.get("suggestions")
+        else:
+            raw = getattr(result, "suggestions", None)
+        return normalize_suggestions(raw)
 
 
 def build_agent_model(settings: Settings, llm: Any) -> AgentModel:

@@ -8,6 +8,7 @@ from app.clients.agent_llm import (
     FakeAgentModel,
     GradeBatch,
     LangChainAgentModel,
+    SuggestionBatch,
     build_agent_model,
 )
 from app.clients.llm import FakeLLM
@@ -137,6 +138,36 @@ def test_fake_agent_model_and_builder():
         [],
     )
     assert direct.tool_calls == []
+    assert len(model.suggest("hello", "你好")) == 3
+
+
+def test_langchain_agent_model_suggest_uses_structured_output(fake_chat):
+    model = LangChainAgentModel(_settings())
+
+    assert model.suggest("问题", "回答") == []
+    fake = fake_chat.instances[-1]
+    assert fake.schema is SuggestionBatch
+    assert fake.kwargs["model"] == "test-model"
+    assert fake.kwargs["temperature"] == 0.3
+    assert fake.kwargs["timeout"] == 10
+
+    fake.response = SuggestionBatch(
+        suggestions=["问题1", "问题2", "问题3", "问题4"]
+    )
+    assert model.suggest("问题", "回答") == ["问题1", "问题2", "问题3"]
+    assert fake.structured_calls == 1
+
+
+def test_langchain_agent_model_suggest_failure_returns_empty(fake_chat):
+    model = LangChainAgentModel(_settings())
+    model.suggest("问题", "回答")
+    fake = fake_chat.instances[-1]
+
+    def fail(messages):
+        raise RuntimeError("suggest unavailable")
+
+    fake.invoke = fail
+    assert model.suggest("问题", "回答") == []
 
 
 def test_router_model_settings_override_llm_settings(fake_chat):

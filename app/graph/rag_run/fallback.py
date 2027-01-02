@@ -33,6 +33,13 @@ class FallbackAgentModel:
     def rewrite(self, question: str, history: list[HistoryTurn]) -> str:
         return self.primary.rewrite(question, history)
 
+    def suggest(self, question: str, answer: str) -> list[str]:
+        try:
+            return self.primary.suggest(question, answer)
+        except Exception as exc:
+            logger.info("agent suggestions unavailable error=%s", type(exc).__name__)
+            return []
+
     def decide(
         self,
         messages: list[BaseMessage],

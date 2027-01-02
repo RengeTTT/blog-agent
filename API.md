@@ -109,7 +109,7 @@ data: <one-line-json>
 事件顺序：
 
 ```text
-meta → status? → token* → citation* → usage? → done
+meta → status? → token* → citation* → usage? → suggestion? → done
 ```
 
 `status` 可在回答过程中重复出现，表示模型正在思考但还没有 content token。
@@ -191,6 +191,19 @@ data: {"promptTokens":320,"completionTokens":96,"totalTokens":416}
 - 在 `citation` 之后、`done` 之前发送。
 - 只有 provider 明确返回 usage 时才发送；无法获得时省略，不要伪造 token 数。
 - Agent 默认请求 provider 返回 usage（`LLM_STREAM_INCLUDE_USAGE=true`）；网关不支持 `stream_options` 时关闭该开关，事件省略；非流式回退不发送 usage。
+
+#### suggestion
+
+```text
+event: suggestion
+data: {"suggestions":["能再详细解释一下吗？","还有哪些相关文章？","这个方案有什么注意事项？"]}
+```
+
+- 可选事件，在 `usage` 之后、`done` 之前发送。
+- `suggestions` 为 2-3 个用户可能继续追问的问题字符串；由回答完成后的额外模型调用生成，复用 Router 模型配置。
+- 正常完成的回答（包括 direct 和固定拒答/无答案）都可以发送；模型失败、超时或清洗后不足 2 条时省略该事件，不影响 `done`。
+- 推荐问题不写入 conversation history；前端点击后作为下一条普通用户消息发送。
+- 数据必须是单行 JSON，不包含引用标记、内部 URL 或密钥。
 
 #### done
 

@@ -30,6 +30,7 @@ from app.graph.rag_run.rules import (
     detect_domain,
 )
 from app.graph.rag_run.state import GraphEvent, RAGState, RetrievalTrace
+from app.graph.rag_run.suggestions import normalize_suggestions
 from app.graph.rag_run.tools import (
     _DECLINE_TOOL_NAME,
     _LIST_TOOL_NAME,
@@ -541,6 +542,13 @@ class RAGGraph:
         state.update(self._guardrail(state))
         return state.get("answer") or ""
 
+    def _suggestions_for(self, question: str, answer: str) -> list[str]:
+        try:
+            return normalize_suggestions(self.agent_model.suggest(question, answer))
+        except Exception as exc:
+            logger.info("agent suggestions unavailable error=%s", type(exc).__name__)
+            return []
+
     def stream_answer(
         self,
         question: str,
@@ -583,6 +591,9 @@ class RAGGraph:
                 for start in range(0, len(fixed), 8):
                     mark_first_token()
                     yield GraphEvent("token", {"text": fixed[start:start + 8]})
+                suggestions = self._suggestions_for(question, fixed)
+                if suggestions:
+                    yield GraphEvent("suggestion", {"suggestions": suggestions})
                 succeeded = True
                 return
 
@@ -591,6 +602,9 @@ class RAGGraph:
                 for start in range(0, len(direct), 8):
                     mark_first_token()
                     yield GraphEvent("token", {"text": direct[start:start + 8]})
+                suggestions = self._suggestions_for(question, direct)
+                if suggestions:
+                    yield GraphEvent("suggestion", {"suggestions": suggestions})
                 succeeded = True
                 return
 
@@ -659,6 +673,10 @@ class RAGGraph:
             # and only when the answer did not come from the non-stream fallback.
             if usage is not None and not stream_failed and not used_fallback:
                 yield GraphEvent("usage", usage.model_dump())
+
+            suggestions = self._suggestions_for(question, final_answer)
+            if suggestions:
+                yield GraphEvent("suggestion", {"suggestions": suggestions})
             succeeded = True
         except Exception as exc:
             error_type = type(exc).__name__

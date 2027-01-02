@@ -90,6 +90,13 @@ class FakeLLM:
         for start in range(0, len(answer), 8):
             yield StreamDelta("content", answer[start:start + 8])
 
+    def suggest(self, question: str, answer: str) -> list[str]:
+        return [
+            "能再详细解释一下吗？",
+            "这个方案有什么注意事项？",
+            "还有哪些相关文章？",
+        ]
+
 
 class OpenAICompatibleLLM:
     def __init__(

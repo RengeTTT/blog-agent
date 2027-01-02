@@ -1,8 +1,8 @@
 # blog-agent · 工程规范（SPEC）
 
-> **版本**：0.5.0  
-> **状态**：已评审生效（2026-12-18 补充 Agentic RAG 核心原则并按 LangGraph 官方 `bind_tools` + `ToolNode` + `with_structured_output` 完成路由重构；`blog_rag_v4` 新索引已构建并切换）  
-> **日期**：2026-12-18  
+> **版本**：0.5.1  
+> **状态**：已评审生效（2026-12-18 补充 Agentic RAG 核心原则并按 LangGraph 官方 `bind_tools` + `ToolNode` + `with_structured_output` 完成路由重构；`blog_rag_v4` 新索引已构建并切换；2027-01-02 增加可选 `suggestion` SSE 追问推荐事件）  
+> **日期**：2027-01-02  
 > **约束级别**：本文件是 blog-agent 项目的最高工程约束。`API.md`、`DEPLOY.md`、`README.md` 和后续代码都必须与本文件一致。
 
 ## 1. 目的
@@ -185,9 +185,9 @@ START
   { "message": "这个博客主要写什么？", "requestId": "optional", "history": [] }
   ```
   `history` 可选，仅由 Java BFF 注入；浏览器不直接调用 Agent。
-- SSE 事件：`meta`、`status`、`token`、`citation`、`usage`、`done`、`error`。
-- 正常顺序：`meta → status? → token* → citation* → usage? → done`；`error` 为终止事件，之后不得再发 `done`。
-- `status` 只在模型产生 reasoning 时发送，可重复，不暴露 reasoning 文本；`usage` 只在 provider 明确返回时发送，不得伪造；`requestId` 只用于日志关联。
+- SSE 事件：`meta`、`status`、`token`、`citation`、`usage`、`suggestion`、`done`、`error`。
+- 正常顺序：`meta → status? → token* → citation* → usage? → suggestion? → done`；`error` 为终止事件，之后不得再发 `done`。
+- `status` 只在模型产生 reasoning 时发送，可重复，不暴露 reasoning 文本；`usage` 只在 provider 明确返回时发送，不得伪造；`suggestion` 是可选追问推荐（2-3 条），模型失败/超时或清洗后不足 2 条时省略；`requestId` 只用于日志关联。
 - 每个事件一行 JSON `data`，事件之间用空行分隔。
 - Citation：
   ```json
@@ -258,7 +258,7 @@ START
 - SPEC 的 MUST 要求能逐条映射到 API/DEPLOY/测试。
 - 入库只包含已发布文章；草稿不可检索。
 - 文章更新/删除后索引同步。
-- SSE 事件顺序与终止语义符合 `meta → status? → token* → citation* → usage? → done`；`usage` 有则发、无则省略，不伪造。
+- SSE 事件顺序与终止语义符合 `meta → status? → token* → citation* → usage? → suggestion? → done`；`usage` 有则发、无则省略，不伪造；`suggestion` 可选，失败不影响 `done`。
 - 通用问题可直接回答；涉及博客事实且无检索依据时明确说明不知道，不编造；citation 只来自检索结果且可打开。
 - 短期多轮：BFF 注入 history 后，追问能改写成独立检索 query；无 history 的旧请求行为不变。
 - 历史问题正/反例通过：明确的对话历史问题可跳过检索；博客事实问题不被误跳过。

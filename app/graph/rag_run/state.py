@@ -44,7 +44,7 @@ class GraphEvent:
     meta/done/error and the HTTP/SSE boundary.
     """
 
-    kind: Literal["status", "token", "citation", "usage"]
+    kind: Literal["status", "token", "citation", "usage", "suggestion"]
     data: dict
 
 
